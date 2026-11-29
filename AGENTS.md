@@ -36,7 +36,7 @@
 - `src/hooks/useScrollSync.ts` synchronizes results panel scrolling with CodeMirror via native DOM scroll events.
 - `src/hooks/useCrossTabRef.ts` provides the `ref()` function for cross-tab variable access with lazy evaluation.
 - `src/store.ts` defines Jotai atoms for persisted state (tabs, font size, word wrap) and the math instance (`mathAtom`) — no manual `useEffect` persistence.
-- `src/components/SortableTab.tsx` is the draggable tab component.
+- `src/components/SortableTab.tsx` is the draggable tab component. On touch screens (`pointer: coarse`) only the active tab shows its ×, so a stray tap can't close an inactive tab.
 - Tailwind CSS v4 is wired through `@tailwindcss/vite` in `vite.config.ts` and imported from `src/index.css`; there is no separate Tailwind config file.
 - Tooltips use `react-tooltip` via a shared `<Tooltip id="header-tooltip">` in `App.tsx`; anchor elements use `data-tooltip-id` + `data-tooltip-content`.
 - Math evaluation uses Math.js. New functions require adding their `*Dependencies` import and entry in `src/constants.ts` — the bundle is built from explicit deps, not `create(all)`.

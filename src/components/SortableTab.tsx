@@ -2,6 +2,7 @@ import { useSortable } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
 import { X } from 'lucide-react';
 import type { NoteTab } from '../types';
+import { useMediaQuery } from '../hooks/useMediaQuery';
 
 export interface SortableTabProps {
   tab: NoteTab;
@@ -52,6 +53,11 @@ export default function SortableTab({
     transition,
     zIndex: isDragging ? 50 : undefined,
   };
+
+  // On touch screens only the active tab shows its ×, so a stray tap on an
+  // inactive tab can't close it.
+  const isTouch = useMediaQuery('(pointer: coarse)');
+  const showClose = tabsLength > 1 && (isActive || !isTouch);
 
   const title = tab.title.trim() || (index === 0 ? 'New Note' : `New Note (${index + 1})`);
 
@@ -105,13 +111,13 @@ export default function SortableTab({
           }}
           onDoubleClick={() => onBeginRename()}
           onKeyDown={onKeyDown}
-          className={`min-w-0 flex-1 h-full px-3 ${tabsLength === 1 ? 'text-center' : 'text-left'}`}
+          className={`min-w-0 flex-1 h-full px-3 ${tabsLength === 1 ? 'text-center' : 'text-left'} ${tabsLength > 1 && !showClose ? 'pr-6' : ''}`}
           title={`${title} (double-click or F2 to rename${tabsLength > 1 ? ', shift-click to close' : ''})`}
         >
           <span className="block truncate">{title}</span>
         </button>
       )}
-      {tabsLength > 1 && (
+      {showClose && (
         <button type="button"
           aria-label={`Close ${title}`}
           onClick={(e) => {
