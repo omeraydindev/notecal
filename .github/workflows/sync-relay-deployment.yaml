@@ -1,0 +1,44 @@
+name: Deploy sync relay
+
+on:
+  push:
+    branches:
+      - main
+    # Deploys restart the Durable Objects (dropping open sync sockets), so only
+    # deploy when the relay actually changed.
+    paths:
+      - 'sync/**'
+      - '.github/workflows/sync-relay-deployment.yaml'
+  # Manual redeploy: Actions tab → "Deploy sync relay" → Run workflow.
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    name: Deploy sync relay worker
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: sync/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+        working-directory: sync
+
+      - name: Deploy worker
+        uses: cloudflare/wrangler-action@v4
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          workingDirectory: sync
+          # SYNC_ALLOWED_ORIGINS: repository variable, comma-separated origins
+          # (e.g. https://notecal.example.com). If unset, the relay rejects all browsers.
+          command: deploy --var ALLOWED_ORIGINS:${{ vars.SYNC_ALLOWED_ORIGINS }}

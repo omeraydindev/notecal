@@ -1,0 +1,18 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "notecal-sync",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+  "durable_objects": {
+    "bindings": [{ "name": "SYNC_ROOM", "class_name": "SyncRoom" }]
+  },
+  // Free plan only supports SQLite-backed Durable Objects.
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["SyncRoom"] }],
+  "vars": {
+    // Comma-separated browser origins allowed to open sockets; "*" allows any.
+    // Only stops other websites from using the relay — not a substitute for auth.
+    // This value is for `wrangler dev`. Production overrides it at deploy time from the
+    // SYNC_ALLOWED_ORIGINS repository variable (see .github/workflows/sync-relay-deployment.yaml).
+    "ALLOWED_ORIGINS": "http://localhost:5173"
+  }
+}

@@ -1,15 +1,16 @@
-import { useState, useEffect, useRef, useCallback, useMemo, lazy, Suspense, type CSSProperties } from 'react';
-import { useAtom } from 'jotai';
-import { useQueryState } from 'nuqs';
+import { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo, lazy, Suspense, type CSSProperties } from 'react';
+import { useAtom, getDefaultStore } from 'jotai';
 import { Tooltip } from 'react-tooltip';
-import { Calculator, Sun, Moon, Monitor, ZoomIn, ZoomOut, Plus, X, WrapText, MoreHorizontal, Download, Upload, Link, Smartphone } from 'lucide-react';
+import { Calculator, Sun, Moon, Monitor, ZoomIn, ZoomOut, Plus, X, WrapText, MoreHorizontal, Download, Upload, Link, Cloud, CloudCheck, CloudOff, CloudAlert } from 'lucide-react';
 import type { MathScope, Result, StoredTabsState } from './types';
-import CodeMirror from '@uiw/react-codemirror';
+import CodeMirror, { ExternalChange } from '@uiw/react-codemirror';
 import { EditorView } from '@codemirror/view';
+import { Transaction } from '@codemirror/state';
 import { autocompletion } from '@codemirror/autocomplete';
 import { mathLanguageExtension } from './mathLanguage';
 import { mathDarkTheme, mathLightTheme } from './mathTheme';
 import { createTab, getNextNewNoteTitle } from './tabUtils';
+import { diffText } from './textDiff';
 import { tabsAtom, windowActiveTabIdAtom, fontSizeAtom, wordWrapAtom, mathAtom } from './store';
 import { processLines } from './evalUtils';
 import { initMath } from './constants';
@@ -20,14 +21,17 @@ import { useAutocomplete } from './hooks/useAutocomplete';
 import { useSelectionPopup } from './hooks/useSelectionPopup';
 import { useVisualLineCounts } from './hooks/useVisualLineCounts';
 import { useTabBackup } from './hooks/useTabBackup';
-import { useTransfer } from './hooks/useTransfer';
 import { useScrollSync } from './hooks/useScrollSync';
+import { useCloudSync } from './hooks/useCloudSync';
+import { SYNC_AVAILABLE } from './sync/types';
+import { takeSyncLinkFromLocation, type SyncLink } from './sync/syncLink';
 import { useTabDnd } from './hooks/useTabDnd';
 import { useCrossTabRef } from './hooks/useCrossTabRef';
 import { useUrlState } from './hooks/useUrlState';
 import SharedStateBanner from './components/SharedStateBanner';
+import ShareModal from './components/ShareModal';
 import SortableTab from './components/SortableTab';
-const TransferModal = lazy(() => import('./components/TransferModal'));
+const SyncModal = lazy(() => import('./components/SyncModal'));
 import {
   DndContext,
   closestCenter,
@@ -100,13 +104,36 @@ export default function App() {
   }, []);
 
   const editorRef = useRef<HTMLDivElement>(null);
+  const editorViewRef = useRef<EditorView | null>(null);
+  const editorTabIdRef = useRef(activeTab?.id);
+  const isViewingSharedRef = useRef(isViewingShared);
   const resultsRef = useRef<HTMLDivElement>(null);
   const renameInputRef = useRef<HTMLInputElement>(null);
   const tabsScrollRef = useRef<HTMLDivElement>(null);
   const scopeRef = useRef<MathScope>({});
   const [isOverflowOpen, setIsOverflowOpen] = useState(false);
   const overflowRef = useRef<HTMLDivElement>(null);
-  const [isTransferOpen, setIsTransferOpen] = useState(false);
+  const [isSyncOpen, setIsSyncOpen] = useState(false);
+  const [syncLink, setSyncLink] = useState<SyncLink | null>(null);
+  const cloudSync = useCloudSync();
+
+  // Sync links (#sync= / #sync-pair=, from the sync dialog's QRs) open the dialog.
+  // Never act on our own: joining replaces this device's notes, and a scanned
+  // pairing QR could be anyone's. The hash is stripped as it's read, so
+  // StrictMode's second run finds nothing.
+  useEffect(() => {
+    if (!SYNC_AVAILABLE) return;
+    const openFromLink = () => {
+      const link = takeSyncLinkFromLocation();
+      if (!link) return;
+      setSyncLink(link);
+      setIsSyncOpen(true);
+    };
+    openFromLink();
+    // A link pasted into an already-open tab only changes the hash.
+    window.addEventListener('hashchange', openFromLink);
+    return () => window.removeEventListener('hashchange', openFromLink);
+  }, []);
 
   useClickOutside(overflowRef, () => setIsOverflowOpen(false), isOverflowOpen);
 
@@ -116,51 +143,54 @@ export default function App() {
 
   const { exportTabs, importTabs } = useTabBackup(tabsState, setTabsState, setIsOverflowOpen);
 
-  const {
-    state: transferState,
-    reset: resetTransfer,
-    startSending: startTransferSend,
-    startReceiving: startTransferReceive,
-    startReceivingWithQr: startTransferReceiveWithQr,
-    prepareSendTo: prepareTransferSend,
-    confirmSend: confirmTransferSend,
-    confirmReceive: confirmTransferReceive,
-  } = useTransfer(tabsState, setTabsState);
-
-  // Transfer links opened from a QR scan:
-  //   ?join=CODE — this device is the receiver (sender showed the QR)
-  //   ?send=CODE — this device is the sender (receiver showed the QR)
-  const [joinParam, setJoinParam] = useQueryState('join');
-  const [sendParam, setSendParam] = useQueryState('send');
-  const transferLinkRef = useRef<{ mode: 'receive' | 'send'; code: string } | null>(null);
-
-  useEffect(() => {
-    if (transferLinkRef.current) return; // Already handled (also guards StrictMode)
-    if (joinParam) {
-      transferLinkRef.current = { mode: 'receive', code: joinParam };
-      setIsTransferOpen(true);
-      startTransferReceive(joinParam);
-      setJoinParam(null);
-      if (sendParam) setSendParam(null); // Clear a stray second param so reloads don't relaunch
-    } else if (sendParam) {
-      transferLinkRef.current = { mode: 'send', code: sendParam };
-      setIsTransferOpen(true);
-      prepareTransferSend(sendParam);
-      setSendParam(null);
-      if (joinParam) setJoinParam(null);
-    }
-  }, [joinParam, sendParam, startTransferReceive, prepareTransferSend, setJoinParam, setSendParam]);
 
   useScrollSync(editorRef, resultsRef, activeTabId);
+
+  useLayoutEffect(() => {
+    editorTabIdRef.current = activeTab?.id;
+    isViewingSharedRef.current = isViewingShared;
+  }, [activeTab?.id, isViewingShared]);
+
+  // Text changed outside the editor (cloud sync): push it into CodeMirror in the same
+  // task as the atom update, as a minimal edit so the cursor and undo history survive.
+  // Waiting for React's render would let a keystroke in between send the editor's stale
+  // text back and erase the remote edit (and react-codemirror would replace the whole doc).
+  useEffect(() => {
+    const store = getDefaultStore();
+    return store.sub(tabsAtom, () => {
+      const view = editorViewRef.current;
+      if (!view || isViewingSharedRef.current) return;
+      const tab = store.get(tabsAtom).tabs.find((t) => t.id === editorTabIdRef.current);
+      const change = tab && diffText(view.state.doc.toString(), tab.text);
+      if (change) {
+        view.dispatch({ changes: change, annotations: [ExternalChange.of(true), Transaction.addToHistory.of(false)] });
+      }
+    });
+  }, []);
+
+  const syncPhase = cloudSync.status.phase;
+  const showSync = SYNC_AVAILABLE && !isViewingShared;
+  const syncLabel = {
+    off: 'Cloud sync: off',
+    standby: 'Cloud sync: running in another tab',
+    connecting: 'Cloud sync: connecting…',
+    synced: 'Cloud sync: synced',
+    offline: 'Cloud sync: offline, will retry',
+    error: 'Cloud sync: error',
+  }[syncPhase];
+  const SyncIcon = syncPhase === 'synced' || syncPhase === 'standby'
+    ? CloudCheck
+    : syncPhase === 'error' ? CloudAlert : syncPhase === 'offline' ? CloudOff : Cloud;
 
   const { sensors, handleDragStart, handleDragEnd, activeId } = useTabDnd(tabs, setTabsState);
 
   const { resolveRef, tabsContentKey, tabScopesRef, tabLastModifiedRef } = useCrossTabRef(tabs);
   const currencyLoadedRef = useRef(false);
 
-  const handleCopyShareLink = useCallback(() => {
-    const url = buildShareUrl({ ...tabsState, activeTabId });
-    navigator.clipboard.writeText(url);
+  // Built when the dialog opens, so the link is a snapshot of that moment.
+  const [shareUrl, setShareUrl] = useState<string | null>(null);
+  const handleCreateShareLink = useCallback(() => {
+    setShareUrl(buildShareUrl({ ...tabsState, activeTabId }));
     setIsOverflowOpen(false);
   }, [tabsState, activeTabId, buildShareUrl]);
 
@@ -370,6 +400,20 @@ export default function App() {
     ...(wordWrap ? [EditorView.lineWrapping] : []),
   ], [editorTheme, selectionExtension, wordWrap, completionSource]);
 
+  // Shown while a lazy modal's chunk downloads (noticeable on first open).
+  const renderModalLoading = (label: string) => (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={label}
+        className={`w-full max-w-sm rounded-xl border shadow-2xl p-5 text-center text-sm ${isDarkMode ? 'bg-slate-900 border-slate-700 text-slate-400' : 'bg-white border-slate-200 text-slate-500'}`}
+      >
+        Loading...
+      </div>
+    </div>
+  );
+
   return (
     <div className={`flex flex-col h-screen font-sans transition-colors duration-200 ${isDarkMode ? 'bg-slate-900 text-slate-100' : 'bg-slate-50 text-slate-900'}`}>
       <style>{`
@@ -377,6 +421,13 @@ export default function App() {
         .no-scrollbar::-webkit-scrollbar { display: none; }
         .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
       `}</style>
+
+      {isViewingShared && (
+        <SharedStateBanner
+          isDarkMode={isDarkMode}
+          onGoBack={handleGoBack}
+        />
+      )}
 
       {/* Header */}
       <header className={`flex items-center justify-between px-5 sm:px-6 py-2.5 border-b shadow-sm z-10 transition-colors duration-200 ${isDarkMode ? 'bg-slate-950 border-slate-800' : 'bg-white border-slate-200'}`}>
@@ -435,13 +486,36 @@ export default function App() {
             >
               {themeMode === 'device' ? <Monitor size={17} /> : themeMode === 'light' ? <Sun size={17} /> : <Moon size={17} />}
             </button>
+
           </div>
+
+          {/* Cloud sync status (all screens) */}
+          {showSync && (
+            <button type="button"
+              onClick={() => setIsSyncOpen(true)}
+              aria-label={syncLabel}
+              className={`p-2.5 rounded-lg border transition-colors ${isDarkMode ? 'border-slate-800 bg-slate-900 hover:border-slate-700' : 'border-slate-200 bg-slate-100 hover:border-slate-300'} ${
+                syncPhase === 'error'
+                  ? 'text-red-500'
+                  : syncPhase === 'synced' || syncPhase === 'standby'
+                    ? isDarkMode ? 'text-emerald-400' : 'text-emerald-600'
+                    : syncPhase === 'offline' || syncPhase === 'connecting'
+                      ? 'text-amber-500'
+                      : isDarkMode ? 'text-slate-400 hover:text-emerald-400' : 'text-slate-500 hover:text-emerald-600'
+              }`}
+              data-tooltip-id="header-tooltip"
+              data-tooltip-content={syncLabel}
+            >
+              <SyncIcon size={17} />
+            </button>
+          )}
 
           {/* Overflow menu (mobile: full, desktop: export/import only) */}
           <div className="relative flex" ref={overflowRef}>
             <button type="button"
               onClick={() => setIsOverflowOpen((v) => !v)}
-              className={`p-2.5 rounded-lg border transition-colors ${isDarkMode ? 'border-slate-800 bg-slate-900 text-slate-400 hover:text-emerald-400 hover:border-slate-700' : 'border-slate-200 bg-slate-100 text-slate-500 hover:text-emerald-600 hover:border-slate-300'}`}
+              aria-label="More options"
+              className={`relative p-2.5 rounded-lg border transition-colors ${isDarkMode ? 'border-slate-800 bg-slate-900 text-slate-400 hover:text-emerald-400 hover:border-slate-700' : 'border-slate-200 bg-slate-100 text-slate-500 hover:text-emerald-600 hover:border-slate-300'}`}
             >
               <MoreHorizontal size={17} />
             </button>
@@ -485,15 +559,6 @@ export default function App() {
                 </div>
                 {/* All-screen items */}
                 <button type="button"
-                  onClick={() => {
-                    setIsOverflowOpen(false);
-                    setIsTransferOpen(true);
-                  }}
-                  className={`flex items-center gap-3 px-3.5 py-2 text-sm transition-colors ${isDarkMode ? 'text-slate-300 hover:bg-slate-800 active:bg-slate-700 hover:text-emerald-400 active:text-emerald-300' : 'text-slate-600 hover:bg-slate-100 active:bg-slate-200 hover:text-emerald-700 active:text-emerald-800'}`}
-                >
-                  <Smartphone size={16} /> Transfer to another device
-                </button>
-                <button type="button"
                   onClick={exportTabs}
                   className={`flex items-center gap-3 px-3.5 py-2 text-sm transition-colors ${isDarkMode ? 'text-slate-300 hover:bg-slate-800 active:bg-slate-700 hover:text-emerald-400 active:text-emerald-300' : 'text-slate-600 hover:bg-slate-100 active:bg-slate-200 hover:text-emerald-700 active:text-emerald-800'}`}
                 >
@@ -508,10 +573,10 @@ export default function App() {
                   </button>
                 )}
                 <button type="button"
-                  onClick={handleCopyShareLink}
+                  onClick={handleCreateShareLink}
                   className={`flex items-center gap-3 px-3.5 py-2 text-sm transition-colors ${isDarkMode ? 'text-slate-300 hover:bg-slate-800 active:bg-slate-700 hover:text-emerald-400 active:text-emerald-300' : 'text-slate-600 hover:bg-slate-100 active:bg-slate-200 hover:text-emerald-700 active:text-emerald-800'}`}
                 >
-                  <Link size={16} /> Copy share link
+                  <Link size={16} /> Create share link
                 </button>
               </div>
             )}
@@ -519,13 +584,6 @@ export default function App() {
 
         </div>
       </header>
-
-      {isViewingShared && (
-        <SharedStateBanner
-          isDarkMode={isDarkMode}
-          onGoBack={handleGoBack}
-        />
-      )}
 
       {/* Tabs */}
       <DndContext
@@ -635,6 +693,7 @@ export default function App() {
           <CodeMirror
             value={text}
             onChange={updateActiveTabText}
+            onCreateEditor={(view) => { editorViewRef.current = view; }}
             theme={isDarkMode ? mathDarkTheme : mathLightTheme}
             extensions={cmExtensions}
             basicSetup={{
@@ -696,41 +755,26 @@ export default function App() {
         </div>
       )}
 
-      {isTransferOpen && (
-        <Suspense
-          fallback={
-            <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
-              <div
-                role="dialog"
-                aria-modal="true"
-                aria-label="Transfer notes"
-                className={`w-full max-w-sm rounded-xl border shadow-2xl p-5 text-center text-sm ${isDarkMode ? 'bg-slate-900 border-slate-700 text-slate-400' : 'bg-white border-slate-200 text-slate-500'}`}
-              >
-                Loading...
-              </div>
-            </div>
-          }
-        >
-          <TransferModal
+      {shareUrl !== null && (
+        <ShareModal
+          isDarkMode={isDarkMode}
+          url={shareUrl}
+          onClose={() => setShareUrl(null)}
+        />
+      )}
+
+      {isSyncOpen && (
+        <Suspense fallback={renderModalLoading('Cloud sync')}>
+          <SyncModal
             isDarkMode={isDarkMode}
-            state={transferState}
-            startInReceive={transferLinkRef.current?.mode === 'receive'}
-            startInSend={transferLinkRef.current?.mode === 'send'}
-            initialCode={transferLinkRef.current?.code ?? ''}
-            onStartSending={startTransferSend}
-            onStartReceiving={startTransferReceive}
-            onStartReceivingWithQr={startTransferReceiveWithQr}
-            onConfirmSend={confirmTransferSend}
-            onCancelConnect={resetTransfer}
-            onConfirmReceive={() => {
-              confirmTransferReceive();
-              setIsTransferOpen(false);
-              transferLinkRef.current = null;
-            }}
+            status={cloudSync.status}
+            link={syncLink}
+            onCreate={cloudSync.create}
+            onJoin={cloudSync.join}
+            onStop={cloudSync.stop}
             onClose={() => {
-              setIsTransferOpen(false);
-              transferLinkRef.current = null; // Don't leak link state into manual opens
-              resetTransfer();
+              setIsSyncOpen(false);
+              setSyncLink(null);
             }}
           />
         </Suspense>
