@@ -10,7 +10,7 @@ import { autocompletion } from '@codemirror/autocomplete';
 import { mathLanguageExtension } from './mathLanguage';
 import { mathDarkTheme, mathLightTheme } from './mathTheme';
 import { createTab, getNextNewNoteTitle } from './tabUtils';
-import { tabsAtom, fontSizeAtom, wordWrapAtom, mathAtom } from './store';
+import { tabsAtom, windowActiveTabIdAtom, fontSizeAtom, wordWrapAtom, mathAtom } from './store';
 import { processLines } from './evalUtils';
 import { initMath } from './constants';
 import { useMediaQuery } from './hooks/useMediaQuery';
@@ -61,8 +61,22 @@ export default function App() {
   );
 
   const tabsState = isViewingShared ? sharedState! : savedTabsState;
-  const { tabs, activeTabId } = tabsState;
-  const activeTab = tabs.find((tab) => tab.id === activeTabId) ?? tabs[0];
+  const { tabs } = tabsState;
+  // Each browser tab keeps its own open note (see windowActiveTabIdAtom); the
+  // shared ?v= view keeps its own in-memory state instead.
+  const [windowActiveTabId, setWindowActiveTabId] = useAtom(windowActiveTabIdAtom);
+  const preferredTabId = isViewingShared ? tabsState.activeTabId : windowActiveTabId;
+  const activeTab = tabs.find((tab) => tab.id === preferredTabId)
+    ?? tabs.find((tab) => tab.id === tabsState.activeTabId)
+    ?? tabs[0];
+  const activeTabId = activeTab.id;
+
+  // Pin whatever this window shows, including the fallback a new window starts
+  // on. Otherwise a window that hasn't picked a tab yet would follow the shared
+  // "last used" tab whenever another window switches.
+  useEffect(() => {
+    if (!isViewingShared && windowActiveTabId !== activeTabId) setWindowActiveTabId(activeTabId);
+  }, [isViewingShared, windowActiveTabId, activeTabId, setWindowActiveTabId]);
   const text = activeTab?.text ?? '';
   const [results, setResults] = useState<Result[]>([]);
   const [fontSize, setFontSize] = useAtom(fontSizeAtom);
@@ -145,10 +159,10 @@ export default function App() {
   const currencyLoadedRef = useRef(false);
 
   const handleCopyShareLink = useCallback(() => {
-    const url = buildShareUrl(tabsState);
+    const url = buildShareUrl({ ...tabsState, activeTabId });
     navigator.clipboard.writeText(url);
     setIsOverflowOpen(false);
-  }, [tabsState, buildShareUrl]);
+  }, [tabsState, activeTabId, buildShareUrl]);
 
   const handleGoBack = useCallback(() => {
     setSharedState(null);
@@ -206,11 +220,19 @@ export default function App() {
     }
   }, [activeTabId, tabs.length]);
 
+  /** Opens `tabId` in this window, and records it as the last-used tab for new windows. */
+  const setActiveTab = (tabId: string) => {
+    if (!isViewingShared) setWindowActiveTabId(tabId);
+    setTabsState((current) => (current.activeTabId === tabId ? current : { ...current, activeTabId: tabId }));
+  };
+
+  // Edits target this window's open tab, not tabsAtom.activeTabId (which
+  // another window may have changed).
   const updateActiveTabText = (nextText: string) => {
     setTabsState((current) => ({
       ...current,
       tabs: current.tabs.map((tab) => (
-        tab.id === current.activeTabId ? { ...tab, text: nextText, lastModified: Date.now() } : tab
+        tab.id === activeTabId ? { ...tab, text: nextText, lastModified: Date.now() } : tab
       )),
     }));
   };
@@ -219,7 +241,7 @@ export default function App() {
     clearPopup();
     setRenameDraft(title);
     setIsRenamingTab(true);
-    setTabsState((current) => ({ ...current, activeTabId: tabId }));
+    setActiveTab(tabId);
   };
 
   const commitRenameActiveTab = () => {
@@ -227,7 +249,7 @@ export default function App() {
     setTabsState((current) => ({
       ...current,
       tabs: current.tabs.map((tab) => (
-        tab.id === current.activeTabId ? { ...tab, title: nextTitle, lastModified: Date.now() } : tab
+        tab.id === activeTabId ? { ...tab, title: nextTitle, lastModified: Date.now() } : tab
       )),
     }));
     setIsRenamingTab(false);
@@ -240,39 +262,30 @@ export default function App() {
   const selectTab = (tabId: string) => {
     clearPopup();
     setIsRenamingTab(false);
-    setTabsState((current) => ({ ...current, activeTabId: tabId }));
+    setActiveTab(tabId);
   };
 
   const addTab = () => {
     clearPopup();
     setIsRenamingTab(false);
-    setTabsState((current) => {
-      const tab = createTab('', getNextNewNoteTitle(current.tabs));
-
-      return {
-        ...current,
-        tabs: [...current.tabs, tab],
-        activeTabId: tab.id,
-      };
-    });
+    const tab = createTab('', getNextNewNoteTitle(tabs));
+    setTabsState((current) => ({ ...current, tabs: [...current.tabs, tab], activeTabId: tab.id }));
+    if (!isViewingShared) setWindowActiveTabId(tab.id);
   };
 
   const closeTab = (tabId: string) => {
     clearPopup();
     setIsRenamingTab(false);
+    const tabIndex = tabs.findIndex((tab) => tab.id === tabId);
+    if (tabs.length <= 1 || tabIndex === -1) return;
+    const nextTabs = tabs.filter((tab) => tab.id !== tabId);
+    const nextActiveTabId = activeTabId === tabId ? nextTabs[Math.max(0, tabIndex - 1)].id : activeTabId;
+
     setTabsState((current) => {
       if (current.tabs.length <= 1) return current;
-
-      const tabIndex = current.tabs.findIndex((tab) => tab.id === tabId);
-      if (tabIndex === -1) return current;
-
-      const nextTabs = current.tabs.filter((tab) => tab.id !== tabId);
-      const nextActiveTabId = current.activeTabId === tabId
-        ? nextTabs[Math.max(0, tabIndex - 1)].id
-        : current.activeTabId;
-
-      return { ...current, tabs: nextTabs, activeTabId: nextActiveTabId };
+      return { ...current, tabs: current.tabs.filter((tab) => tab.id !== tabId), activeTabId: nextActiveTabId };
     });
+    if (!isViewingShared) setWindowActiveTabId(nextActiveTabId);
   };
 
   // Styling and layout calculations

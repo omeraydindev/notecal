@@ -19,6 +19,20 @@ export const tabsAtom = atomWithStorage<StoredTabsState>(
   { getOnInit: true },
 );
 
+/**
+ * The note tab open in this browser tab. sessionStorage is per browser tab
+ * (survives reloads, never shared with other windows), so two windows can show
+ * different notes while the notes themselves stay shared through tabsAtom's
+ * localStorage. tabsAtom.activeTabId stays as the tab used last in any window:
+ * new windows start there, and it's the fallback when this window's tab is gone.
+ */
+export const windowActiveTabIdAtom = atomWithStorage<string | null>(
+  'notecal-activeTab',
+  null,
+  createJSONStorage(() => sessionStorage),
+  { getOnInit: true },
+);
+
 const defaultFontSize = typeof window !== 'undefined' && window.innerWidth < 768 ? 12 : 16;
 
 const isValidFontSize = (v: unknown): v is number =>
