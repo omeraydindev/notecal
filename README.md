@@ -19,6 +19,7 @@ savings = income - rent    // 3,800
 - Cross-tab variable references (`ref("Tab Name", "var")`) - use variables defined in other tabs
 - Shareable URLs (`?v=...`) - export your entire notebook as a compressed URL
 - Cloud sync - keep a notebook in sync across devices with a sync code or QR, end-to-end encrypted and no account needed
+- [WebMCP](https://github.com/webmachinelearning/webmcp) (beta) - let AI agents read, search, calculate with and edit your notes
 - Syntax highlighting
 - Dark/light mode
 - Word wrapping

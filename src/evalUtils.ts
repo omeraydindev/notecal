@@ -88,7 +88,7 @@ export const evaluateSingle = (
   scope: MathScope,
   math: MathInstance,
   currentIdx?: number,
-): { text: string; value: number | null; raw: unknown } => {
+): { text: string; value: number | null; raw: unknown; error?: string } => {
   const processedExpr = preprocessExpr(expr, currentIdx);
   if (!processedExpr) return { text: '', value: null, raw: null };
 
@@ -120,8 +120,10 @@ export const evaluateSingle = (
     }
 
     return { text: '', value: null, raw: null };
-  } catch {
-    return { text: '', value: null, raw: null };
+  } catch (error) {
+    // The editor shows nothing for lines that don't compute (they may just be prose);
+    // the message is kept for callers that know the line is meant as math (WebMCP evaluate).
+    return { text: '', value: null, raw: null, error: error instanceof Error ? error.message : String(error) };
   }
 };
 
@@ -139,7 +141,9 @@ export const processLines = (lines: string[], scope: MathScope, math: MathInstan
     }
 
     const evaluated = evaluateSingle(strippedLine.expr, scope, math, idx);
-    results.push({ text: evaluated.text, value: evaluated.value });
+    results.push(evaluated.error
+      ? { text: evaluated.text, value: evaluated.value, error: evaluated.error }
+      : { text: evaluated.text, value: evaluated.value });
 
     if (evaluated.raw != null && typeof evaluated.raw !== 'function') {
       scope[`_L${idx + 1}`] = evaluated.raw;

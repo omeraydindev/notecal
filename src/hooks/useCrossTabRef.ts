@@ -8,7 +8,6 @@ export function useCrossTabRef(tabs: NoteTab[]) {
   const math = useAtomValue(mathAtom);
   const tabScopesRef = useRef<Record<string, MathScope>>({});
   const evaluatingTabsSet = useRef(new Set<string>());
-  const tabLastModifiedRef = useRef<Record<string, number>>({});
 
   const tabsContentKey = useMemo(
     () => tabs.map((t) => `${t.id}:${t.lastModified}`).join('|'),
@@ -41,5 +40,5 @@ export function useCrossTabRef(tabs: NoteTab[]) {
     return val;
   };
 
-  return { resolveRef, tabsContentKey, tabScopesRef, tabLastModifiedRef };
+  return { resolveRef, tabsContentKey, tabScopesRef };
 }

@@ -17,6 +17,8 @@ export type MathDisplayObject = {
 export interface Result {
   text: string;
   value: number | null;
+  /** Math.js error message when the line failed to evaluate (not shown in the editor). */
+  error?: string;
 }
 
 export interface NoteTab {

@@ -1,7 +1,7 @@
 import { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo, lazy, Suspense, type CSSProperties } from 'react';
 import { useAtom, getDefaultStore } from 'jotai';
 import { Tooltip } from 'react-tooltip';
-import { Calculator, Sun, Moon, Monitor, ZoomIn, ZoomOut, Plus, X, WrapText, MoreHorizontal, Download, Upload, Link, Cloud, CloudCheck, CloudOff, CloudAlert } from 'lucide-react';
+import { Calculator, Sun, Moon, Monitor, ZoomIn, ZoomOut, Plus, X, WrapText, MoreHorizontal, Download, Upload, Link, Cloud, CloudCheck, CloudOff, CloudAlert, Bot } from 'lucide-react';
 import type { MathScope, Result, StoredTabsState } from './types';
 import CodeMirror, { ExternalChange } from '@uiw/react-codemirror';
 import { EditorView } from '@codemirror/view';
@@ -11,7 +11,7 @@ import { mathLanguageExtension } from './mathLanguage';
 import { mathDarkTheme, mathLightTheme } from './mathTheme';
 import { createTab, getNextNewNoteTitle } from './tabUtils';
 import { diffText } from './textDiff';
-import { tabsAtom, windowActiveTabIdAtom, fontSizeAtom, wordWrapAtom, mathAtom } from './store';
+import { tabsAtom, windowActiveTabIdAtom, fontSizeAtom, wordWrapAtom, mathAtom, webMcpEnabledAtom } from './store';
 import { processLines } from './evalUtils';
 import { initMath } from './constants';
 import { useMediaQuery } from './hooks/useMediaQuery';
@@ -25,6 +25,8 @@ import { useScrollSync } from './hooks/useScrollSync';
 import { useCloudSync } from './hooks/useCloudSync';
 import { SYNC_AVAILABLE } from './sync/types';
 import { takeSyncLinkFromLocation, type SyncLink } from './sync/syncLink';
+import { webMcpSupport } from './webMcp';
+import { useWebMcp } from './hooks/useWebMcp';
 import { useTabDnd } from './hooks/useTabDnd';
 import { useCrossTabRef } from './hooks/useCrossTabRef';
 import { useUrlState } from './hooks/useUrlState';
@@ -86,7 +88,20 @@ export default function App() {
   const [fontSize, setFontSize] = useAtom(fontSizeAtom);
   const [wordWrap, setWordWrap] = useAtom(wordWrapAtom);
   const [isRenamingTab, setIsRenamingTab] = useState(false);
+  // The tab the rename started on. Commit targets it by id, and the input only shows on it,
+  // so a note switched or deleted from outside the editor (WebMCP open_note/delete_note,
+  // cloud sync) can't redirect the user's typed title to a different note.
+  const [renamingTabId, setRenamingTabId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
+  // If the open note changes from outside the editor mid-rename, cancel the rename, as clicking
+  // another tab does. Adjusted during render (React's pattern for reacting to a changed value):
+  // it only fires when activeTabId actually changes, so a rename that is just starting (which
+  // switches to its tab in the same update) is never cancelled.
+  const [renameCheckTabId, setRenameCheckTabId] = useState(activeTabId);
+  if (renameCheckTabId !== activeTabId) {
+    setRenameCheckTabId(activeTabId);
+    if (isRenamingTab && renamingTabId !== activeTabId) setIsRenamingTab(false);
+  }
   const [math, setMath] = useAtom(mathAtom);
   
   // Theme mode: 'device' follows system, 'light'/'dark' are explicit
@@ -184,7 +199,12 @@ export default function App() {
 
   const { sensors, handleDragStart, handleDragEnd, activeId } = useTabDnd(tabs, setTabsState);
 
-  const { resolveRef, tabsContentKey, tabScopesRef, tabLastModifiedRef } = useCrossTabRef(tabs);
+  const { resolveRef, tabsContentKey, tabScopesRef } = useCrossTabRef(tabs);
+  const tabsContentKeyRef = useRef<string | null>(null);
+  const [webMcpEnabled, setWebMcpEnabled] = useAtom(webMcpEnabledAtom);
+  // Not offered in ?v= shared view: those notes aren't the user's to expose.
+  const showWebMcpToggle = webMcpSupport === 'native' && !isViewingShared;
+  useWebMcp(showWebMcpToggle && webMcpEnabled);
   const currencyLoadedRef = useRef(false);
 
   // Built when the dialog opens, so the link is a snapshot of that moment.
@@ -216,14 +236,13 @@ export default function App() {
     }
     currencyLoadedRef.current = currencyLoaded;
 
-    // Invalidate cached scopes for tabs whose content changed since last evaluation
-    for (const tab of tabs) {
-      const prev = tabLastModifiedRef.current[tab.id];
-      if (prev !== undefined && prev !== tab.lastModified) {
-        delete tabScopesRef.current[tab.title];
-      }
-      tabLastModifiedRef.current[tab.id] = tab.lastModified;
+    // Any note change (edit, rename, add, delete) clears every cached scope, not just the
+    // changed note's: a note that ref()s a note that ref()s the changed one would otherwise
+    // keep serving values computed from the old text. Scopes are rebuilt lazily on the next ref().
+    if (tabsContentKeyRef.current !== null && tabsContentKeyRef.current !== tabsContentKey) {
+      Object.keys(tabScopesRef.current).forEach(k => delete tabScopesRef.current[k]);
     }
+    tabsContentKeyRef.current = tabsContentKey;
 
     const scope: MathScope = { ref: resolveRef };
     const newResults = processLines(text.split('\n'), scope, math);
@@ -270,16 +289,18 @@ export default function App() {
   const beginRenameTab = (tabId: string, title: string) => {
     clearPopup();
     setRenameDraft(title);
+    setRenamingTabId(tabId);
     setIsRenamingTab(true);
     setActiveTab(tabId);
   };
 
   const commitRenameActiveTab = () => {
     const nextTitle = renameDraft.trim() || 'Untitled';
+    const targetId = renamingTabId;
     setTabsState((current) => ({
       ...current,
       tabs: current.tabs.map((tab) => (
-        tab.id === activeTabId ? { ...tab, title: nextTitle, lastModified: Date.now() } : tab
+        tab.id === targetId ? { ...tab, title: nextTitle, lastModified: Date.now() } : tab
       )),
     }));
     setIsRenamingTab(false);
@@ -578,6 +599,32 @@ export default function App() {
                 >
                   <Link size={16} /> Create share link
                 </button>
+                {/* Experimental: only offered when the browser supports WebMCP */}
+                {showWebMcpToggle && (
+                  <>
+                    <div className={`mx-3.5 my-1.5 border-t ${isDarkMode ? 'border-slate-700' : 'border-slate-200'}`} />
+                    <button type="button"
+                      role="switch"
+                      aria-checked={webMcpEnabled}
+                      onClick={() => setWebMcpEnabled(!webMcpEnabled)}
+                      className={`flex items-center gap-3 px-3.5 py-2 text-sm transition-colors ${isDarkMode ? 'text-slate-300 hover:bg-slate-800 active:bg-slate-700' : 'text-slate-600 hover:bg-slate-100 active:bg-slate-200'}`}
+                    >
+                      <Bot size={16} />
+                      <span>WebMCP</span>
+                      <span className={`px-1.5 rounded border text-xs leading-4 ${isDarkMode ? 'border-slate-700 text-slate-400' : 'border-slate-300 text-slate-500'}`}>
+                        Beta
+                      </span>
+                      <span
+                        aria-hidden="true"
+                        className={`ml-auto relative inline-flex h-4 w-7 shrink-0 rounded-full transition-colors ${
+                          webMcpEnabled ? 'bg-emerald-500' : isDarkMode ? 'bg-slate-600' : 'bg-slate-300'
+                        }`}
+                      >
+                        <span className={`absolute top-0.5 left-0.5 h-3 w-3 rounded-full bg-white shadow transition-transform ${webMcpEnabled ? 'translate-x-3' : ''}`} />
+                      </span>
+                    </button>
+                  </>
+                )}
               </div>
             )}
           </div>
@@ -607,7 +654,7 @@ export default function App() {
                   index={index}
                   isActive={isActive}
                   isDarkMode={isDarkMode}
-                  isRenaming={isActive && isRenamingTab}
+                  isRenaming={isActive && isRenamingTab && tab.id === renamingTabId}
                   renameDraft={renameDraft}
                   tabsLength={tabs.length}
                   onSelect={() => selectTab(tab.id)}

@@ -47,4 +47,7 @@ export const fontSizeAtom = atomWithStorage<number>(
 
 export const wordWrapAtom = atomWithStorage<boolean>('notecal-wordWrap', false, undefined, { getOnInit: true });
 
+/** Opt-in for exposing notes to in-browser AI agents via WebMCP (off by default). */
+export const webMcpEnabledAtom = atomWithStorage<boolean>('notecal-webmcp', false, undefined, { getOnInit: true });
+
 export const mathAtom = atom<MathInstance | null>(null);
