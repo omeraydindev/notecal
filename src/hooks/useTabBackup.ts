@@ -1,6 +1,8 @@
 import { useCallback } from 'react';
 import type { StoredTabsState } from '../types';
 import { normalizeTabsState } from '../tabUtils';
+import { resetNoteHistory } from '../noteHistory';
+import { clearToast } from '../toast';
 
 export function useTabBackup(
   tabsState: StoredTabsState,
@@ -32,6 +34,9 @@ export function useTabBackup(
           const normalized = normalizeTabsState(data);
           if (normalized) {
             setTabsState(normalized);
+            // Old undo stacks and pending Undo toasts belong to the notes that were just replaced.
+            resetNoteHistory();
+            clearToast();
           } else {
             alert('Invalid file format.');
           }

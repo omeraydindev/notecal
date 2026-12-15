@@ -1,53 +1,51 @@
-import { useEffect, type RefObject } from 'react';
+import { useEffect, useLayoutEffect, type RefObject } from 'react';
 
+/**
+ * Keeps the results panel scrolled with the editor. `scroller` is the current editor's
+ * `.cm-scroller` (view.scrollDOM); the editor is remounted per note, so this rebinds then.
+ * `renderedResults` (the wrap-adjusted rows the panel shows) re-aligns after the panel's
+ * content changes: a position set before the new note's rows rendered gets clamped to the old
+ * panel height.
+ */
 export function useScrollSync(
-  editorRef: RefObject<HTMLDivElement | null>,
+  scroller: HTMLElement | null,
   resultsRef: RefObject<HTMLDivElement | null>,
-  activeTabId: string,
+  renderedResults: unknown,
 ) {
   useEffect(() => {
-    const editorContainer = editorRef.current;
-    const resultsPanel = resultsRef.current;
-    if (!editorContainer || !resultsPanel) return;
-
-    const findAndAttachScroller = (): (() => void) | undefined => {
-      const scroller = editorContainer.querySelector('.cm-scroller');
-      if (!scroller) {
-        setTimeout(findAndAttachScroller, 50);
-        return;
-      }
-
-      const handleEditorScroll = () => {
-        if (resultsPanel.scrollTop !== scroller.scrollTop) {
-          resultsPanel.scrollTop = scroller.scrollTop;
-        }
-      };
-
-      const handleResultsScroll = () => {
-        if (scroller.scrollTop !== resultsPanel.scrollTop) {
-          scroller.scrollTop = resultsPanel.scrollTop;
-        }
-      };
-
-      scroller.addEventListener('scroll', handleEditorScroll, { passive: true });
-      resultsPanel.addEventListener('scroll', handleResultsScroll, { passive: true });
-      return () => {
-        scroller.removeEventListener('scroll', handleEditorScroll);
-        resultsPanel.removeEventListener('scroll', handleResultsScroll);
-      };
-    };
-
-    const cleanup = findAndAttachScroller();
-    return () => {
-      if (cleanup) cleanup();
-    };
-  }, [editorRef, resultsRef]);
-
-  useEffect(() => {
-    const scroller = editorRef.current?.querySelector('.cm-scroller');
     const resultsPanel = resultsRef.current;
     if (!scroller || !resultsPanel) return;
 
+    const handleEditorScroll = () => {
+      if (resultsPanel.scrollTop !== scroller.scrollTop) {
+        resultsPanel.scrollTop = scroller.scrollTop;
+      }
+    };
+
+    const handleResultsScroll = () => {
+      // A panel still too short for the editor's position (its rows not rendered or measured
+      // yet, e.g. right after a note's scroll position was restored) gets clamped at its
+      // bottom; that clamp must not drag the editor back up.
+      const pinnedAtBottom = resultsPanel.scrollTop + resultsPanel.clientHeight >= resultsPanel.scrollHeight - 1;
+      if (pinnedAtBottom && scroller.scrollTop > resultsPanel.scrollTop) return;
+      if (scroller.scrollTop !== resultsPanel.scrollTop) {
+        scroller.scrollTop = resultsPanel.scrollTop;
+      }
+    };
+
     resultsPanel.scrollTop = scroller.scrollTop;
-  }, [activeTabId, editorRef, resultsRef]);
+    scroller.addEventListener('scroll', handleEditorScroll, { passive: true });
+    resultsPanel.addEventListener('scroll', handleResultsScroll, { passive: true });
+    return () => {
+      scroller.removeEventListener('scroll', handleEditorScroll);
+      resultsPanel.removeEventListener('scroll', handleResultsScroll);
+    };
+  }, [scroller, resultsRef]);
+
+  useLayoutEffect(() => {
+    const resultsPanel = resultsRef.current;
+    if (scroller && resultsPanel && resultsPanel.scrollTop !== scroller.scrollTop) {
+      resultsPanel.scrollTop = scroller.scrollTop;
+    }
+  }, [renderedResults, scroller, resultsRef]);
 }

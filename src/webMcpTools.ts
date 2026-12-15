@@ -1,7 +1,10 @@
 import { getDefaultStore } from 'jotai';
 import { tabsAtom, mathAtom, windowActiveTabIdAtom } from './store';
 import { currencyCodes, processLines, stripComments } from './evalUtils';
-import { createTab } from './tabUtils';
+import { createTab, getUniqueTitle } from './tabUtils';
+import { normalizeLineEndings } from './textDiff';
+import { recordAgentEdit, undoRecordedEdit } from './noteHistory';
+import { showToast } from './toast';
 import type { ModelContextTool } from './webMcp';
 import type { MathInstance, MathScope, NoteTab, StoredTabsState } from './types';
 
@@ -17,6 +20,8 @@ import type { MathInstance, MathScope, NoteTab, StoredTabsState } from './types'
  *   other notes (through ref() chains) that changed because of the edit (NoteCal's equivalent of
  *   a linter pass after an edit). Computed from before/after snapshots with a fresh ref()
  *   resolver, never from the app's cache.
+ * - Every change shows a toast with Undo in the window that ran the tool, and text edits are
+ *   recorded as undo steps in that window's note history (Cmd+Z in the note), see noteHistory.ts.
  */
 
 type ResolveRef = (tabName: string, varName: string) => unknown;
@@ -162,7 +167,8 @@ function requireString(input: Record<string, unknown>, key: string, allowEmpty =
   const value = input[key];
   if (typeof value !== 'string') throw toolError(`"${key}" must be a string.`);
   if (!allowEmpty && !value.trim()) throw toolError(`"${key}" must not be empty.`);
-  return value;
+  // The editor stores \n line breaks; \r\n from an agent would never match or diff cleanly.
+  return normalizeLineEndings(value);
 }
 
 /** The read-before-write guard. */
@@ -194,8 +200,83 @@ function setTabs(update: (state: StoredTabsState) => StoredTabsState): Snapshots
   return { before, after: store.get(tabsAtom).tabs };
 }
 
+// --- undo -------------------------------------------------------------------------------------
+
+function couldNotUndo(title: string, reason = 'changed since') {
+  showToast(`Couldn't undo: "${title}" ${reason}`);
+}
+
+/** Puts a removed note back at `index`, under a free title (ref() finds notes by title). */
+function restoreNote(tab: NoteTab, index: number) {
+  const { tabs } = store.get(tabsAtom);
+  // Already back (cloud sync restores a deleted note another device typed into): nothing to do.
+  if (tabs.some((t) => t.id === tab.id)) return;
+  const title = getUniqueTitle(tab.title, tabs);
+  setTabs((s) => {
+    if (s.tabs.some((t) => t.id === tab.id)) return s;
+    const next = [...s.tabs];
+    next.splice(Math.min(index, next.length), 0, { ...tab, title, lastModified: Date.now() });
+    return { ...s, tabs: next };
+  });
+  if (title !== tab.title) showToast(`Restored as "${title}"`);
+}
+
+/** Saves a note's text undone from a toast while the note isn't open (open notes save through the editor). */
+function writeNoteText(id: string, text: string) {
+  store.set(tabsAtom, (s) => ({ ...s, tabs: s.tabs.map((t) => (t.id === id ? { ...t, text, lastModified: Date.now() } : t)) }));
+}
+
+/**
+ * Replaces a note's text as an agent edit: recorded as one undo step in this window's history
+ * for the note (before the atom write, so App's sync bridge finds the editor up to date), with
+ * an Undo toast that works as long as nothing else was recorded in the note since.
+ */
 function replaceNoteText(id: string, text: string): Snapshots {
-  return setTabs((s) => ({ ...s, tabs: s.tabs.map((t) => (t.id === id ? { ...t, text, lastModified: Date.now() } : t)) }));
+  const current = store.get(tabsAtom).tabs.find((t) => t.id === id);
+  const edit = current ? recordAgentEdit(id, current.text, text) : null;
+  const snapshots = setTabs((s) => ({ ...s, tabs: s.tabs.map((t) => (t.id === id ? { ...t, text, lastModified: Date.now() } : t)) }));
+  if (current && edit) {
+    showToast(`Agent edited "${current.title}"`, {
+      label: 'Undo',
+      run: () => {
+        if (!store.get(tabsAtom).tabs.some((t) => t.id === id)) couldNotUndo(current.title, 'no longer exists');
+        else if (!undoRecordedEdit(edit, (undone) => writeNoteText(id, undone))) couldNotUndo(current.title);
+      },
+    });
+  }
+  return snapshots;
+}
+
+/**
+ * Removes a note. If this window shows it, moves to the neighbour like closing a tab by hand,
+ * rather than falling back to another window's last-used note.
+ */
+function removeNote(id: string): Snapshots {
+  const { tabs } = store.get(tabsAtom);
+  if (store.get(windowActiveTabIdAtom) === id) {
+    const index = tabs.findIndex((t) => t.id === id);
+    const remaining = tabs.filter((t) => t.id !== id);
+    if (remaining.length) store.set(windowActiveTabIdAtom, remaining[Math.max(0, index - 1)].id);
+  }
+  return setTabs((s) => {
+    const index = s.tabs.findIndex((t) => t.id === id);
+    const remaining = s.tabs.filter((t) => t.id !== id);
+    if (index === -1 || remaining.length === 0) return s;
+    const activeTabId = s.activeTabId === id ? remaining[Math.max(0, index - 1)].id : s.activeTabId;
+    return { ...s, tabs: remaining, activeTabId };
+  });
+}
+
+/** Moves a note to a 0-based index in the tab order. */
+function moveNote(id: string, index: number): Snapshots {
+  return setTabs((s) => {
+    const from = s.tabs.findIndex((t) => t.id === id);
+    if (from === -1) return s;
+    const next = [...s.tabs];
+    const [moved] = next.splice(from, 1);
+    next.splice(Math.min(index, next.length), 0, moved);
+    return { ...s, tabs: next };
+  });
 }
 
 const MAX_OTHER_NOTE_LINES = 100;
@@ -370,12 +451,18 @@ function parseEdits(raw: unknown): EditInput[] {
     if (typeof edit?.old_text !== 'string' || typeof edit?.new_text !== 'string') {
       throw toolError(`edits[${i}] needs string "old_text" and "new_text".`);
     }
-    return { old_text: edit.old_text, new_text: edit.new_text, replace_all: edit.replace_all === true };
+    return {
+      old_text: normalizeLineEndings(edit.old_text),
+      new_text: normalizeLineEndings(edit.new_text),
+      replace_all: edit.replace_all === true,
+    };
   });
 }
 
 /** Applies all edits against the original text; throws a steering error on any problem. */
-function applyEdits(text: string, edits: EditInput[]): string {
+function applyEdits(original: string, edits: EditInput[]): string {
+  // old_text is \n-normalized, so match against a \n view of notes stored with \r\n (older data).
+  const text = normalizeLineEndings(original);
   const label = (i: number) => (edits.length === 1 ? 'old_text' : `edits[${i}].old_text`);
   const ranges: Array<{ start: number; end: number; newText: string }> = [];
 
@@ -442,7 +529,7 @@ Syntax:
 - Plain numbers show with thousands separators and at most 4 decimals; values with units show in full. Only numbers, booleans and units display a result (text or list results show nothing).
 When writing, match the note's style (aligned "=", comment style, blank lines between sections).
 
-App: notes are stored in this browser, and NoteCal has no undo. Users can turn on end-to-end encrypted cloud sync (cloud button in the header), which copies every change, including yours, to all their synced devices. From the ⋯ menu they can export a backup or create a share link (a read-only snapshot that won't update). You can't use these yourself; mention them only when the user asks about backups, sharing or syncing.`;
+App: notes are stored in this browser. Each of your changes shows the user a notice with Undo in the NoteCal window that ran your tool, and the user can also undo your edits to a note's text with Cmd/Ctrl+Z in that note; undo history doesn't survive a reload. Users can turn on end-to-end encrypted cloud sync (cloud button in the header), which copies every change, including yours, to all their synced devices. From the ⋯ menu they can export a backup or create a share link (a read-only snapshot that won't update). You can't use these yourself; mention them only when the user asks about undo, backups, sharing or syncing.`;
 
 // --- tools ----------------------------------------------------------------------------------
 
@@ -644,7 +731,19 @@ export function buildTools(): ModelContextTool[] {
         const text = requireString(input, 'text');
         requireUniqueTitle(title);
         const tab = createTab(text, title);
-        return describeChange(tab.id, setTabs((s) => ({ ...s, tabs: [...s.tabs, tab] })));
+        const result = describeChange(tab.id, setTabs((s) => ({ ...s, tabs: [...s.tabs, tab] })));
+        showToast(`Agent created "${title}"`, {
+          label: 'Undo',
+          run: () => {
+            const { tabs } = store.get(tabsAtom);
+            const now = tabs.find((t) => t.id === tab.id);
+            if (!now) couldNotUndo(title, 'no longer exists');
+            else if (now.text !== tab.text) couldNotUndo(title);
+            else if (tabs.length <= 1) couldNotUndo(title, 'is the only note');
+            else removeNote(tab.id);
+          },
+        });
+        return result;
       },
     },
     {
@@ -838,13 +937,16 @@ export function buildTools(): ModelContextTool[] {
         }
         const from = tabs.findIndex((t) => t.id === tab.id);
         if (from === position - 1) throw toolError(`"${tab.title}" is already at position ${position}.`);
-        const { after } = setTabs((s) => {
-          const index = s.tabs.findIndex((t) => t.id === tab.id);
-          if (index === -1) return s;
-          const next = [...s.tabs];
-          const [moved] = next.splice(index, 1);
-          next.splice(Math.min(position - 1, next.length), 0, moved);
-          return { ...s, tabs: next };
+        const { after } = moveNote(tab.id, position - 1);
+        showToast(`Agent moved "${tab.title}"`, {
+          label: 'Undo',
+          run: () => {
+            // Only while it's still where the agent put it; otherwise a later reorder would be undone.
+            const index = store.get(tabsAtom).tabs.findIndex((t) => t.id === tab.id);
+            if (index === -1) couldNotUndo(tab.title, 'no longer exists');
+            else if (index !== position - 1) couldNotUndo(tab.title, 'was moved since');
+            else moveNote(tab.id, from);
+          },
         });
         return { moved: { id: tab.id, title: tab.title, position }, order: after.map((t, i) => ({ position: i + 1, title: t.title })) };
       },
@@ -867,7 +969,21 @@ export function buildTools(): ModelContextTool[] {
         if (title === tab.title) throw toolError(`The note is already titled "${title}".`);
         requireUniqueTitle(title, tab.id);
         const brokenRefs = findRefsTo(tab.title, tab.id);
-        const snapshots = setTabs((s) => ({ ...s, tabs: s.tabs.map((t) => (t.id === tab.id ? { ...t, title, lastModified: Date.now() } : t)) }));
+        const rename = (from: string, to: string) =>
+          setTabs((s) => ({ ...s, tabs: s.tabs.map((t) => (t.id === tab.id && t.title === from ? { ...t, title: to, lastModified: Date.now() } : t)) }));
+        const snapshots = rename(tab.title, title);
+        showToast(`Agent renamed "${tab.title}" to "${title}"`, {
+          label: 'Undo',
+          run: () => {
+            const { tabs } = store.get(tabsAtom);
+            const now = tabs.find((t) => t.id === tab.id);
+            if (!now) couldNotUndo(title, 'no longer exists');
+            else if (now.title !== title) couldNotUndo(title, 'was renamed since');
+            else if (tabs.some((t) => t.id !== tab.id && t.title === tab.title)) {
+              couldNotUndo(title, `can't be renamed back: another note is titled "${tab.title}"`);
+            } else rename(title, tab.title);
+          },
+        });
         return {
           id: tab.id,
           previous_title: tab.title,
@@ -897,19 +1013,13 @@ export function buildTools(): ModelContextTool[] {
         const { tabs } = store.get(tabsAtom);
         if (tabs.length <= 1) throw toolError('This is the only note; NoteCal always keeps at least one.');
         const brokenRefs = findRefsTo(tab.title, tab.id);
-        // Like closing a tab by hand: if this window shows the deleted note, move it to the
-        // neighbour rather than falling back to another window's last-used note.
-        if (store.get(windowActiveTabIdAtom) === tab.id) {
-          const index = tabs.findIndex((t) => t.id === tab.id);
-          const remaining = tabs.filter((t) => t.id !== tab.id);
-          store.set(windowActiveTabIdAtom, remaining[Math.max(0, index - 1)].id);
-        }
-        const snapshots = setTabs((s) => {
-          const index = s.tabs.findIndex((t) => t.id === tab.id);
-          const remaining = s.tabs.filter((t) => t.id !== tab.id);
-          if (index === -1 || remaining.length === 0) return s;
-          const activeTabId = s.activeTabId === tab.id ? remaining[Math.max(0, index - 1)].id : s.activeTabId;
-          return { ...s, tabs: remaining, activeTabId };
+        const index = tabs.findIndex((t) => t.id === tab.id);
+        const snapshots = removeNote(tab.id);
+        // Puts the note back where it was, with this window's undo history for it (kept by
+        // noteHistory). It doesn't switch the user's view, like the other tools.
+        showToast(`Agent deleted "${tab.title}"`, {
+          label: 'Undo',
+          run: () => restoreNote(tab, index),
         });
         return {
           deleted: { id: tab.id, title: tab.title },

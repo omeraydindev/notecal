@@ -1,16 +1,27 @@
-import { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo, lazy, Suspense, type CSSProperties } from 'react';
+import { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo, useSyncExternalStore, lazy, Suspense, type CSSProperties } from 'react';
 import { useAtom, getDefaultStore } from 'jotai';
 import { Tooltip } from 'react-tooltip';
-import { Calculator, Sun, Moon, Monitor, ZoomIn, ZoomOut, Plus, X, WrapText, MoreHorizontal, Download, Upload, Link, Cloud, CloudCheck, CloudOff, CloudAlert, Bot } from 'lucide-react';
-import type { MathScope, Result, StoredTabsState } from './types';
-import CodeMirror, { ExternalChange } from '@uiw/react-codemirror';
-import { EditorView } from '@codemirror/view';
-import { Transaction } from '@codemirror/state';
+import { Calculator, Sun, Moon, Monitor, ZoomIn, ZoomOut, Plus, X, WrapText, MoreHorizontal, Download, Upload, Link, Cloud, CloudCheck, CloudOff, CloudAlert, Bot, Undo2, Redo2 } from 'lucide-react';
+import type { MathScope, NoteTab, Result, StoredTabsState } from './types';
+import CodeMirror from '@uiw/react-codemirror';
+import { EditorView, type ViewUpdate } from '@codemirror/view';
+import { undo, redo, undoDepth, redoDepth } from '@codemirror/commands';
 import { autocompletion } from '@codemirror/autocomplete';
 import { mathLanguageExtension } from './mathLanguage';
 import { mathDarkTheme, mathLightTheme } from './mathTheme';
-import { createTab, getNextNewNoteTitle } from './tabUtils';
-import { diffText } from './textDiff';
+import { createTab, getNextNewNoteTitle, getUniqueTitle } from './tabUtils';
+import { normalizeLineEndings } from './textDiff';
+import {
+  getHistoryGeneration,
+  historyKeyFor,
+  initialEditorState,
+  noteEditorExtension,
+  resetNoteHistory,
+  subscribeHistoryGeneration,
+  syncExternalTexts,
+  restoreScroll,
+} from './noteHistory';
+import { clearToast, showToast } from './toast';
 import { tabsAtom, windowActiveTabIdAtom, fontSizeAtom, wordWrapAtom, mathAtom, webMcpEnabledAtom } from './store';
 import { processLines } from './evalUtils';
 import { initMath } from './constants';
@@ -19,7 +30,7 @@ import { useClickOutside } from './hooks/useClickOutside';
 import { useCurrencyRates } from './hooks/useCurrencyRates';
 import { useAutocomplete } from './hooks/useAutocomplete';
 import { useSelectionPopup } from './hooks/useSelectionPopup';
-import { useVisualLineCounts } from './hooks/useVisualLineCounts';
+import { useWrappedLineLayout } from './hooks/useWrappedLineLayout';
 import { useTabBackup } from './hooks/useTabBackup';
 import { useScrollSync } from './hooks/useScrollSync';
 import { useCloudSync } from './hooks/useCloudSync';
@@ -28,11 +39,13 @@ import { takeSyncLinkFromLocation, type SyncLink } from './sync/syncLink';
 import { webMcpSupport } from './webMcp';
 import { useWebMcp } from './hooks/useWebMcp';
 import { useTabDnd } from './hooks/useTabDnd';
+import { useTapWithoutBlur } from './hooks/useTapWithoutBlur';
 import { useCrossTabRef } from './hooks/useCrossTabRef';
 import { useUrlState } from './hooks/useUrlState';
 import SharedStateBanner from './components/SharedStateBanner';
 import ShareModal from './components/ShareModal';
 import SortableTab from './components/SortableTab';
+import Toast from './components/Toast';
 const SyncModal = lazy(() => import('./components/SyncModal'));
 import {
   DndContext,
@@ -119,8 +132,18 @@ export default function App() {
   }, []);
 
   const editorRef = useRef<HTMLDivElement>(null);
-  const editorViewRef = useRef<EditorView | null>(null);
-  const editorTabIdRef = useRef(activeTab?.id);
+  // The editor is remounted per note (keyed by its history key), so each note keeps its own
+  // undo history, cursor and scroll position (see noteHistory.ts).
+  const [editorView, setEditorView] = useState<EditorView | null>(null);
+  const editorHistoryKey = historyKeyFor(activeTabId, isViewingShared);
+  // Bumped when every note is replaced (import, sync join, leaving the shared view): the open
+  // note's editor then remounts with a fresh history.
+  const historyGeneration = useSyncExternalStore(subscribeHistoryGeneration, getHistoryGeneration);
+  const [historyDepth, setHistoryDepth] = useState({ undo: 0, redo: 0 });
+  const isCoarsePointer = useMediaQuery('(pointer: coarse)');
+  // Touch-screen undo/redo buttons; taps run through useTapWithoutBlur so the keyboard stays open.
+  const [undoButton, setUndoButton] = useState<HTMLButtonElement | null>(null);
+  const [redoButton, setRedoButton] = useState<HTMLButtonElement | null>(null);
   const isViewingSharedRef = useRef(isViewingShared);
   const resultsRef = useRef<HTMLDivElement>(null);
   const renameInputRef = useRef<HTMLInputElement>(null);
@@ -159,29 +182,48 @@ export default function App() {
   const { exportTabs, importTabs } = useTabBackup(tabsState, setTabsState, setIsOverflowOpen);
 
 
-  useScrollSync(editorRef, resultsRef, activeTabId);
-
+  const latestTabsRef = useRef(tabs);
   useLayoutEffect(() => {
-    editorTabIdRef.current = activeTab?.id;
     isViewingSharedRef.current = isViewingShared;
-  }, [activeTab?.id, isViewingShared]);
+    latestTabsRef.current = tabs;
+  }, [isViewingShared, tabs]);
 
-  // Text changed outside the editor (cloud sync): push it into CodeMirror in the same
-  // task as the atom update, as a minimal edit so the cursor and undo history survive.
-  // Waiting for React's render would let a keystroke in between send the editor's stale
-  // text back and erase the remote edit (and react-codemirror would replace the whole doc).
+  // Text changed outside the editor (cloud sync, other windows): push it into CodeMirror and
+  // every kept note history in the same task as the atom update, as minimal unrecorded edits
+  // so the cursor and undo history survive. Waiting for React's render would let a keystroke
+  // in between send the editor's stale text back and erase the remote edit.
   useEffect(() => {
     const store = getDefaultStore();
     return store.sub(tabsAtom, () => {
-      const view = editorViewRef.current;
-      if (!view || isViewingSharedRef.current) return;
-      const tab = store.get(tabsAtom).tabs.find((t) => t.id === editorTabIdRef.current);
-      const change = tab && diffText(view.state.doc.toString(), tab.text);
-      if (change) {
-        view.dispatch({ changes: change, annotations: [ExternalChange.of(true), Transaction.addToHistory.of(false)] });
-      }
+      if (!isViewingSharedRef.current) syncExternalTexts(store.get(tabsAtom).tabs);
     });
   }, []);
+
+  // Read once per mounted editor: react-codemirror only uses initialState when it creates the view.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const editorInitialState = useMemo(() => initialEditorState(editorHistoryKey, text), [editorHistoryKey, historyGeneration]);
+
+  const readHistoryDepth = useCallback((state: EditorView['state']) => {
+    const next = { undo: undoDepth(state), redo: redoDepth(state) };
+    setHistoryDepth((prev) => (prev.undo === next.undo && prev.redo === next.redo ? prev : next));
+  }, []);
+
+  // Stable, like updateActiveTabText: react-codemirror reconfigures the editor whenever
+  // onChange's or onUpdate's identity changes.
+  const handleEditorUpdate = useCallback((update: ViewUpdate) => {
+    if (update.transactions.length) readHistoryDepth(update.state);
+  }, [readHistoryDepth]);
+
+  const undoInEditor = useCallback(() => { if (editorView) undo(editorView); }, [editorView]);
+  const redoInEditor = useCallback(() => { if (editorView) redo(editorView); }, [editorView]);
+  useTapWithoutBlur(undoButton, undoInEditor);
+  useTapWithoutBlur(redoButton, redoInEditor);
+
+  const handleCreateEditor = (view: EditorView) => {
+    setEditorView(view);
+    readHistoryDepth(view.state);
+    restoreScroll(editorHistoryKey, view);
+  };
 
   const syncPhase = cloudSync.status.phase;
   const showSync = SYNC_AVAILABLE && !isViewingShared;
@@ -215,6 +257,10 @@ export default function App() {
   }, [tabsState, activeTabId, buildShareUrl]);
 
   const handleGoBack = useCallback(() => {
+    // A pending "Closed … · Undo" would reopen into the shared notes that are going away,
+    // and their histories are of no further use.
+    clearToast();
+    resetNoteHistory();
     setSharedState(null);
     clearUrlParam();
   }, [clearUrlParam]);
@@ -277,14 +323,15 @@ export default function App() {
 
   // Edits target this window's open tab, not tabsAtom.activeTabId (which
   // another window may have changed).
-  const updateActiveTabText = (nextText: string) => {
+  // Stable per note: react-codemirror reconfigures the editor whenever onChange's identity changes.
+  const updateActiveTabText = useCallback((nextText: string) => {
     setTabsState((current) => ({
       ...current,
       tabs: current.tabs.map((tab) => (
         tab.id === activeTabId ? { ...tab, text: nextText, lastModified: Date.now() } : tab
       )),
     }));
-  };
+  }, [activeTabId, setTabsState]);
 
   const beginRenameTab = (tabId: string, title: string) => {
     clearPopup();
@@ -337,12 +384,40 @@ export default function App() {
       return { ...current, tabs: current.tabs.filter((tab) => tab.id !== tabId), activeTabId: nextActiveTabId };
     });
     if (!isViewingShared) setWindowActiveTabId(nextActiveTabId);
+    const closed = tabs[tabIndex];
+    showToast(`Closed "${closed.title}"`, { label: 'Undo', run: () => reopenTab(closed, tabIndex) });
+  };
+
+  /**
+   * Undo for closing a note: puts it back where it was and opens it. Its undo history was kept.
+   * If another note took its title meanwhile (e.g. + created a new "New Note (2)"), it comes back
+   * as "Title (2)" so ref() lookups by title stay unambiguous.
+   */
+  const reopenTab = (tab: NoteTab, index: number) => {
+    // Runs from a toast, long after the render that created it: read the notes as they are now.
+    const currentTabs = latestTabsRef.current;
+    // Already back (e.g. cloud sync restored it because another device typed into it): just open it.
+    if (!currentTabs.some((t) => t.id === tab.id)) {
+      const title = getUniqueTitle(tab.title, currentTabs);
+      setTabsState((current) => {
+        if (current.tabs.some((t) => t.id === tab.id)) return current;
+        const nextTabs = [...current.tabs];
+        nextTabs.splice(Math.min(index, nextTabs.length), 0, { ...tab, title, lastModified: Date.now() });
+        return { ...current, tabs: nextTabs, activeTabId: tab.id };
+      });
+      if (title !== tab.title) showToast(`Restored as "${title}"`);
+    }
+    setTabsState((current) => (current.activeTabId === tab.id ? current : { ...current, activeTabId: tab.id }));
+    if (!isViewingShared) setWindowActiveTabId(tab.id);
   };
 
   // Styling and layout calculations
   const lineHeight = fontSize * 2;
 
-  const visualResults = useVisualLineCounts(wordWrap, lineHeight, editorRef, results);
+  // With word wrap on, results are placed at their lines' tops as CodeMirror lays them out.
+  const { wrappedLayout, heightListener } = useWrappedLineLayout(wordWrap, editorView);
+
+  useScrollSync(editorView?.scrollDOM ?? null, resultsRef, wrappedLayout ?? results);
 
   const paddingTop = 24;
   const paddingBottom = `calc(${paddingTop}px + 50vh)`;
@@ -394,6 +469,8 @@ export default function App() {
   }), [lineHeight, fontSize]);
 
   const cmExtensions = useMemo(() => [
+    noteEditorExtension(editorHistoryKey),
+    heightListener,
     mathLanguageExtension,
     editorTheme,
     selectionExtension,
@@ -419,7 +496,7 @@ export default function App() {
       }],
     }),
     ...(wordWrap ? [EditorView.lineWrapping] : []),
-  ], [editorTheme, selectionExtension, wordWrap, completionSource]);
+  ], [editorHistoryKey, heightListener, editorTheme, selectionExtension, wordWrap, completionSource]);
 
   // Shown while a lazy modal's chunk downloads (noticeable on first open).
   const renderModalLoading = (label: string) => (
@@ -509,6 +586,35 @@ export default function App() {
             </button>
 
           </div>
+
+          {/* Undo/redo on touch screens, which have no Cmd+Z. Taps go through useTapWithoutBlur so
+              the on-screen keyboard stays open; preventDefault on pointerdown does the same for a
+              mouse or pen, which use onClick. */}
+          {isCoarsePointer && (
+            <div className={`flex items-center rounded-lg border transition-colors ${isDarkMode ? 'border-slate-800 bg-slate-900 text-slate-400' : 'border-slate-200 bg-slate-100 text-slate-500'}`}>
+              <button type="button"
+                ref={setUndoButton}
+                onPointerDown={(e) => e.preventDefault()}
+                onClick={undoInEditor}
+                disabled={!historyDepth.undo}
+                aria-label="Undo"
+                className={`p-2.5 rounded-l-lg transition-colors disabled:opacity-40 ${isDarkMode ? 'enabled:active:text-emerald-400' : 'enabled:active:text-emerald-600'}`}
+              >
+                <Undo2 size={17} />
+              </button>
+              <div className={`w-px h-4 ${isDarkMode ? 'bg-slate-800' : 'bg-slate-300'}`}></div>
+              <button type="button"
+                ref={setRedoButton}
+                onPointerDown={(e) => e.preventDefault()}
+                onClick={redoInEditor}
+                disabled={!historyDepth.redo}
+                aria-label="Redo"
+                className={`p-2.5 rounded-r-lg transition-colors disabled:opacity-40 ${isDarkMode ? 'enabled:active:text-emerald-400' : 'enabled:active:text-emerald-600'}`}
+              >
+                <Redo2 size={17} />
+              </button>
+            </div>
+          )}
 
           {/* Cloud sync status (all screens) */}
           {showSync && (
@@ -738,9 +844,14 @@ export default function App() {
             }
           `}</style>
           <CodeMirror
-            value={text}
+            key={`${historyGeneration}:${editorHistoryKey}`}
+            // CodeMirror stores \n; a note still holding \r\n (older data, older synced clients) would
+            // otherwise differ on every mount and be replaced wholesale, dropping its undo history.
+            value={normalizeLineEndings(text)}
+            initialState={editorInitialState}
             onChange={updateActiveTabText}
-            onCreateEditor={(view) => { editorViewRef.current = view; }}
+            onUpdate={handleEditorUpdate}
+            onCreateEditor={handleCreateEditor}
             theme={isDarkMode ? mathDarkTheme : mathLightTheme}
             extensions={cmExtensions}
             basicSetup={{
@@ -762,6 +873,9 @@ export default function App() {
               foldKeymap: false,
               completionKeymap: false,
               lintKeymap: false,
+              // Per-note history comes from noteEditorExtension.
+              history: false,
+              historyKeymap: false,
             }}
             style={{
               fontSize: `${fontSize}px`,
@@ -780,7 +894,17 @@ export default function App() {
             style={sharedStyle}
             className={`w-full h-full px-4 md:px-6 overflow-y-auto overflow-x-hidden results-scroll font-mono text-right transition-colors duration-200 ${isDarkMode ? 'text-emerald-400' : 'text-emerald-600'}`}
           >
-             {visualResults.map((res, i) => (
+             {wrappedLayout ? (
+               <div className="relative" style={{ height: wrappedLayout.height }}>
+                 {results.map((res, i) => (
+                   res.text && i < wrappedLayout.tops.length ? (
+                     <div key={i} style={{ top: wrappedLayout.tops[i], height: lineHeight }} className="absolute inset-x-0 truncate pr-2 tracking-wide font-medium">
+                       {res.text}
+                     </div>
+                   ) : null
+                 ))}
+               </div>
+             ) : results.map((res, i) => (
                <div key={i} style={{ height: lineHeight }} className="truncate pr-2 tracking-wide font-medium">
                  {res.text}
                </div>
@@ -826,6 +950,8 @@ export default function App() {
           />
         </Suspense>
       )}
+
+      <Toast isDarkMode={isDarkMode} />
 
       <Tooltip
         id="header-tooltip"

@@ -1,4 +1,5 @@
 import type { NoteTab, StoredTabsState } from './types';
+import { normalizeLineEndings } from './textDiff';
 
 export const createTabId = () => `tab-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
@@ -23,7 +24,7 @@ export const normalizeTab = (tab: unknown, index: number): NoteTab | null => {
     title: typeof candidate.title === 'string' && candidate.title.trim()
       ? candidate.title.trim()
       : getDefaultTabTitle(index),
-    text: candidate.text,
+    text: normalizeLineEndings(candidate.text),
     lastModified: typeof candidate.lastModified === 'number' ? candidate.lastModified : 0,
   };
 };
@@ -60,4 +61,13 @@ export const getNextNewNoteTitle = (tabs: NoteTab[]) => {
   }
 
   return `New Note (${index})`;
+};
+
+/** `title`, or `title (2)`, `title (3)`, … if another note already has it (ref() finds notes by title). */
+export const getUniqueTitle = (title: string, tabs: readonly NoteTab[]) => {
+  const existingTitles = new Set(tabs.map((tab) => tab.title.trim()));
+  if (!existingTitles.has(title)) return title;
+  let index = 2;
+  while (existingTitles.has(`${title} (${index})`)) index += 1;
+  return `${title} (${index})`;
 };

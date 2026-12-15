@@ -26,3 +26,9 @@ export const diffText = (prev: string, next: string) => {
 
   return { from, to: endPrev, insert: next.slice(from, endNext) };
 };
+
+/**
+ * CodeMirror stores every line break as \n, so text compared or diffed against an editor
+ * state must use \n too, or offsets shift by one per \r\n.
+ */
+export const normalizeLineEndings = (text: string) => (text.includes('\r') ? text.replace(/\r\n?/g, '\n') : text);

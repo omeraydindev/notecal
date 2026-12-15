@@ -13,6 +13,7 @@ savings = income - rent    // 3,800
 - Shorthand multipliers (k, m, b)
 - Live currency conversion using mathjs units (`100 usd to eur`, `1 eur to try`, etc.)
 - Multiple note tabs with persisted titles and content
+- Undo/redo per note
 - Line and block comments (`//`, `/* ... */`)
 - Instant result popup on text selection
 - Line result references (`$1`, `$-1`, etc.) - reuse any previous line's result by number

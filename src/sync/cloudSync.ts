@@ -2,6 +2,8 @@ import * as Y from 'yjs';
 import { getDefaultStore } from 'jotai';
 import { tabsAtom } from '../store';
 import { createTab } from '../tabUtils';
+import { resetNoteHistory } from '../noteHistory';
+import { clearToast } from '../toast';
 import type { NoteTab } from '../types';
 import { OFF_STATUS, SYNC_STORAGE_KEY, type SyncStatus } from './types';
 import { readTabs, writeTabs } from './yTabs';
@@ -404,6 +406,8 @@ class Session {
         return;
       }
       this.syncAtomFromDoc(); // Replaces local tabs, same as importing.
+      resetNoteHistory();
+      clearToast();
       this.mode = 'resume';
       this.bridge();
     }
