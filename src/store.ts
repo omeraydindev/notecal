@@ -47,7 +47,15 @@ export const fontSizeAtom = atomWithStorage<number>(
 
 export const wordWrapAtom = atomWithStorage<boolean>('notecal-wordWrap', false, undefined, { getOnInit: true });
 
+/** Whether this window shows the AI chat (per browser tab, like the open note). */
+export const chatOpenAtom = atomWithStorage<boolean>('notecal-chatOpen', false, createJSONStorage(() => sessionStorage), {
+  getOnInit: true,
+});
+
 /** Opt-in for exposing notes to in-browser AI agents via WebMCP (off by default). */
 export const webMcpEnabledAtom = atomWithStorage<boolean>('notecal-webmcp', false, undefined, { getOnInit: true });
+
+/** Opt-in for the AI assistant (header button + panel), off by default like other Beta features. */
+export const aiChatEnabledAtom = atomWithStorage<boolean>('notecal-ai-chat', false, undefined, { getOnInit: true });
 
 export const mathAtom = atom<MathInstance | null>(null);

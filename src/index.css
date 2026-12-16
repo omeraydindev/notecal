@@ -1,4 +1,11 @@
 @import "tailwindcss";
+@import "tw-animate-css";
+@import "shadcn/tailwind.css";
+
+/* shadcn/ui components (src/components/ui) are used by the chat only. Their tokens and base
+   styles are scoped to .chat-root at the end of this file, so the rest of NoteCal is unaffected;
+   `dark:` follows the .dark class the chat root gets from isDarkMode. */
+@custom-variant dark (&:is(.dark *));
 
 /* CodeMirror custom styling for NoteCal */
 .cm-editor {
@@ -86,5 +93,85 @@
 
   .results-scroll::-webkit-scrollbar {
     display: none;
+  }
+}
+
+/* shadcn/ui tokens, mapped onto NoteCal's slate + emerald palette. Only .chat-root defines the
+   variables, so these utilities resolve inside the chat and nowhere else. No radius or font
+   overrides: the components use Tailwind's default rounded-* and the app font. */
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+}
+
+.chat-root {
+  /* Only for the components' nested radii, e.g. calc(var(--radius) - 3px) on buttons inside an
+     input group; equals rounded-lg. Without it those calcs are invalid and the corners go square. */
+  --radius: 0.5rem;
+  --background: var(--color-white);
+  --foreground: var(--color-slate-800);
+  --card: var(--color-white);
+  --card-foreground: var(--color-slate-800);
+  --popover: var(--color-white);
+  --popover-foreground: var(--color-slate-800);
+  --primary: var(--color-emerald-600);
+  --primary-foreground: var(--color-white);
+  --secondary: var(--color-slate-100);
+  --secondary-foreground: var(--color-slate-800);
+  --muted: var(--color-slate-100);
+  --muted-foreground: var(--color-slate-500);
+  --accent: var(--color-slate-100);
+  --accent-foreground: var(--color-slate-900);
+  --destructive: var(--color-red-600);
+  --border: var(--color-slate-200);
+  --input: var(--color-slate-200);
+  --ring: var(--color-emerald-500);
+}
+
+.chat-root.dark {
+  --background: var(--color-slate-950);
+  --foreground: var(--color-slate-200);
+  --card: var(--color-slate-900);
+  --card-foreground: var(--color-slate-200);
+  --popover: var(--color-slate-900);
+  --popover-foreground: var(--color-slate-200);
+  --primary: var(--color-emerald-500);
+  --primary-foreground: var(--color-slate-950);
+  --secondary: var(--color-slate-800);
+  --secondary-foreground: var(--color-slate-200);
+  --muted: var(--color-slate-900);
+  --muted-foreground: var(--color-slate-400);
+  --accent: var(--color-slate-800);
+  --accent-foreground: var(--color-slate-100);
+  --destructive: var(--color-red-400);
+  --border: var(--color-slate-800);
+  --input: var(--color-slate-700);
+  --ring: var(--color-emerald-500);
+  color-scheme: dark;
+}
+
+@layer base {
+  .chat-root,
+  .chat-root * {
+    @apply border-border outline-ring/50;
+  }
+  .chat-root {
+    @apply bg-background text-foreground;
   }
 }

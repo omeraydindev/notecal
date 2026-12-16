@@ -22,7 +22,29 @@ import type { MathInstance, MathScope, NoteTab, StoredTabsState } from './types'
  *   resolver, never from the app's cache.
  * - Every change shows a toast with Undo in the window that ran the tool, and text edits are
  *   recorded as undo steps in that window's note history (Cmd+Z in the note), see noteHistory.ts.
+ *   Callers with their own undo UI (the in-app chat's turn overview) pass a ToolContext to turn
+ *   the toasts off and receive each change instead.
  */
+
+/** One change a tool made to the notes, with what's needed to show and undo it. */
+export type AgentChange =
+  | { kind: 'text'; noteId: string; title: string; before: string; after: string }
+  | { kind: 'create'; note: NoteTab; index: number }
+  | { kind: 'rename'; noteId: string; from: string; to: string }
+  | { kind: 'move'; noteId: string; title: string; from: number; to: number }
+  | { kind: 'delete'; note: NoteTab; index: number };
+
+export interface ToolContext {
+  /** No Undo toasts: the caller shows the changes itself. */
+  quiet?: boolean;
+  /** Called after every change a tool makes. */
+  onChange?: (change: AgentChange) => void;
+  /**
+   * Replaces the NoteCal description (syntax + app behaviour) that list_notes' description
+   * carries, for callers that put it in a system prompt instead. '' leaves it out.
+   */
+  about?: string;
+}
 
 type ResolveRef = (tabName: string, varName: string) => unknown;
 
@@ -206,6 +228,12 @@ function couldNotUndo(title: string, reason = 'changed since') {
   showToast(`Couldn't undo: "${title}" ${reason}`);
 }
 
+/** Reports a change to the caller, and shows its Undo toast unless the caller asked for quiet. */
+function reportChange(ctx: ToolContext, change: AgentChange, message: string, undo: () => void) {
+  ctx.onChange?.(change);
+  if (!ctx.quiet) showToast(message, { label: 'Undo', run: undo });
+}
+
 /** Puts a removed note back at `index`, under a free title (ref() finds notes by title). */
 function restoreNote(tab: NoteTab, index: number) {
   const { tabs } = store.get(tabsAtom);
@@ -231,18 +259,20 @@ function writeNoteText(id: string, text: string) {
  * for the note (before the atom write, so App's sync bridge finds the editor up to date), with
  * an Undo toast that works as long as nothing else was recorded in the note since.
  */
-function replaceNoteText(id: string, text: string): Snapshots {
+function replaceNoteText(ctx: ToolContext, id: string, text: string): Snapshots {
   const current = store.get(tabsAtom).tabs.find((t) => t.id === id);
   const edit = current ? recordAgentEdit(id, current.text, text) : null;
   const snapshots = setTabs((s) => ({ ...s, tabs: s.tabs.map((t) => (t.id === id ? { ...t, text, lastModified: Date.now() } : t)) }));
   if (current && edit) {
-    showToast(`Agent edited "${current.title}"`, {
-      label: 'Undo',
-      run: () => {
+    reportChange(
+      ctx,
+      { kind: 'text', noteId: id, title: current.title, before: current.text, after: text },
+      `Agent edited "${current.title}"`,
+      () => {
         if (!store.get(tabsAtom).tabs.some((t) => t.id === id)) couldNotUndo(current.title, 'no longer exists');
         else if (!undoRecordedEdit(edit, (undone) => writeNoteText(id, undone))) couldNotUndo(current.title);
       },
-    });
+    );
   }
   return snapshots;
 }
@@ -277,6 +307,127 @@ function moveNote(id: string, index: number): Snapshots {
     next.splice(Math.min(index, next.length), 0, moved);
     return { ...s, tabs: next };
   });
+}
+
+const changeNoteId = (c: AgentChange) => (c.kind === 'create' || c.kind === 'delete' ? c.note.id : c.noteId);
+
+/**
+ * Reverts one note's changes from an agent turn (`changes` in the order they happened, all for
+ * the same note), if the note still looks the way the agent left it. Returns why not otherwise,
+ * having changed nothing. Text is restored as a recorded agent edit, so Cmd+Z can redo it.
+ */
+export function revertNoteChanges(changes: readonly AgentChange[]): string | null {
+  if (!changes.length) return null;
+  const id = changeNoteId(changes[0]);
+  const of = <K extends AgentChange['kind']>(kind: K) =>
+    changes.filter((c): c is Extract<AgentChange, { kind: K }> => c.kind === kind);
+  const created = of('create')[0];
+  const deleted = of('delete').at(-1);
+  const texts = of('text');
+  const renames = of('rename');
+  const moves = of('move');
+  const { tabs } = store.get(tabsAtom);
+  const now = tabs.find((t) => t.id === id);
+
+  if (created) {
+    // Created and deleted in the same turn: nothing left to undo.
+    if (deleted) return null;
+    if (!now) return 'no longer exists';
+    if (now.text !== (texts.at(-1)?.after ?? created.note.text) || now.title !== (renames.at(-1)?.to ?? created.note.title)) {
+      return 'changed since';
+    }
+    if (tabs.length <= 1) return 'is the only note';
+    removeNote(id);
+    return null;
+  }
+
+  if (deleted) {
+    // Cloud sync brings a deleted note back when another device typed into it.
+    if (now) return 'is back already';
+    restoreNote({ ...deleted.note, title: renames[0]?.from ?? deleted.note.title }, moves[0]?.from ?? deleted.index);
+    const before = texts[0]?.before;
+    if (before !== undefined && before !== deleted.note.text) replaceNoteText({ quiet: true }, id, before);
+    return null;
+  }
+
+  if (!now) return 'no longer exists';
+  if (texts.length && now.text !== texts.at(-1)!.after) return 'changed since';
+  if (renames.length && now.title !== renames.at(-1)!.to) return 'was renamed since';
+  const originalTitle = renames[0]?.from;
+  if (originalTitle !== undefined && tabs.some((t) => t.id !== id && t.title === originalTitle)) {
+    return `can't be renamed back: another note is titled "${originalTitle}"`;
+  }
+  if (moves.length && tabs.findIndex((t) => t.id === id) !== moves.at(-1)!.to) return 'was moved since';
+
+  if (texts.length) replaceNoteText({ quiet: true }, id, texts[0].before);
+  if (originalTitle !== undefined) {
+    setTabs((s) => ({ ...s, tabs: s.tabs.map((t) => (t.id === id ? { ...t, title: originalTitle, lastModified: Date.now() } : t)) }));
+  }
+  if (moves.length) moveNote(id, moves[0].from);
+  return null;
+}
+
+/**
+ * Redo for revertNoteChanges: puts the agent's version of the note back, refused with a reason
+ * (same wording) unless the note still looks the way the undo left it.
+ */
+export function reapplyNoteChanges(changes: readonly AgentChange[]): string | null {
+  if (!changes.length) return null;
+  const id = changeNoteId(changes[0]);
+  const of = <K extends AgentChange['kind']>(kind: K) =>
+    changes.filter((c): c is Extract<AgentChange, { kind: K }> => c.kind === kind);
+  const created = of('create')[0];
+  const deleted = of('delete').at(-1);
+  const texts = of('text');
+  const renames = of('rename');
+  const moves = of('move');
+  const { tabs } = store.get(tabsAtom);
+  const now = tabs.find((t) => t.id === id);
+
+  if (created) {
+    if (deleted) return null;
+    if (now) return 'is back already';
+    restoreNote(
+      { ...created.note, text: texts.at(-1)?.after ?? created.note.text, title: renames.at(-1)?.to ?? created.note.title },
+      moves.at(-1)?.to ?? created.index,
+    );
+    return null;
+  }
+
+  if (deleted) {
+    if (!now) return 'no longer exists';
+    if (now.text !== (texts[0]?.before ?? deleted.note.text) || now.title !== (renames[0]?.from ?? deleted.note.title)) {
+      return 'changed since';
+    }
+    if (tabs.length <= 1) return 'is the only note';
+    removeNote(id);
+    return null;
+  }
+
+  if (!now) return 'no longer exists';
+  if (texts.length && now.text !== texts[0].before) return 'changed since';
+  if (renames.length && now.title !== renames[0].from) return 'was renamed since';
+  const agentTitle = renames.at(-1)?.to;
+  if (agentTitle !== undefined && tabs.some((t) => t.id !== id && t.title === agentTitle)) {
+    return `can't be renamed again: another note is titled "${agentTitle}"`;
+  }
+  if (moves.length && tabs.findIndex((t) => t.id === id) !== moves[0].from) return 'was moved since';
+
+  if (texts.length) replaceNoteText({ quiet: true }, id, texts.at(-1)!.after);
+  if (agentTitle !== undefined) {
+    setTabs((s) => ({ ...s, tabs: s.tabs.map((t) => (t.id === id ? { ...t, title: agentTitle, lastModified: Date.now() } : t)) }));
+  }
+  if (moves.length) moveNote(id, moves.at(-1)!.to);
+  return null;
+}
+
+/** Each line's result as NoteCal shows it, with ref() over the current notes; [] while math loads. */
+export function noteResults(text: string): string[] {
+  try {
+    return computeResults(text, makeResolver(store.get(tabsAtom).tabs));
+  } catch {
+    return [];
+  }
 }
 
 const MAX_OTHER_NOTE_LINES = 100;
@@ -515,7 +666,8 @@ function applyEdits(original: string, edits: EditInput[]): string {
  * where every agent sees it (~450 tokens). Keep in sync with evalUtils.ts (preprocessing) and
  * constants.ts (bundled Math.js functions), and its App paragraph in sync with the UI.
  */
-const NOTECAL_ABOUT = `NoteCal is a notepad calculator. Each note is freeform text, evaluated line by line top to bottom; NoteCal shows each line's result next to it. Lines that aren't valid math show no result, so prose is fine.
+/** What NoteCal is and its full syntax, for agents. Keep in sync with evalUtils.ts and constants.ts. */
+export const NOTECAL_SYNTAX = `NoteCal is a notepad calculator. Each note is freeform text, evaluated line by line top to bottom; NoteCal shows each line's result next to it. Lines that aren't valid math show no result, so prose is fine.
 
 Syntax:
 - Variables: rent = 1200, then rent * 12. Compound: x += 5 (also -= *= /=).
@@ -527,16 +679,25 @@ Syntax:
 - Other notes: ref("note title", "variable"); NaN if missing. Renaming a note breaks refs to its old title.
 - Operators: + - * / ^ %, comparisons, and/or/not. Functions: sqrt pow exp log log10 round floor ceil sign mod factorial random sin cos tan asin acos atan sum mean median min max to toBest unit. Constants: pi e tau Infinity.
 - Plain numbers show with thousands separators and at most 4 decimals; values with units show in full. Only numbers, booleans and units display a result (text or list results show nothing).
-When writing, match the note's style (aligned "=", comment style, blank lines between sections).
+When writing, match the note's style (aligned "=", comment style, blank lines between sections).`;
 
-App: notes are stored in this browser. Each of your changes shows the user a notice with Undo in the NoteCal window that ran your tool, and the user can also undo your edits to a note's text with Cmd/Ctrl+Z in that note; undo history doesn't survive a reload. Users can turn on end-to-end encrypted cloud sync (cloud button in the header), which copies every change, including yours, to all their synced devices. From the ⋯ menu they can export a backup or create a share link (a read-only snapshot that won't update). You can't use these yourself; mention them only when the user asks about undo, backups, sharing or syncing.`;
+/** Storage, sync, export and sharing, which agents should only bring up when asked. */
+export const NOTECAL_APP_FEATURES =
+  'Users can turn on end-to-end encrypted cloud sync (cloud button in the header), which copies every change, ' +
+  'including yours, to all their synced devices. From the ⋯ menu they can export a backup or create a share link ' +
+  "(a read-only snapshot that won't update). You can't use these yourself; mention them only when the user asks " +
+  'about undo, backups, sharing or syncing.';
+
+const NOTECAL_ABOUT = `${NOTECAL_SYNTAX}
+
+App: notes are stored in this browser. Each of your changes shows the user a notice with Undo in the NoteCal window that ran your tool, and the user can also undo your edits to a note's text with Cmd/Ctrl+Z in that note; undo history doesn't survive a reload. ${NOTECAL_APP_FEATURES}`;
 
 // --- tools ----------------------------------------------------------------------------------
 
 const idProp = { type: 'string', description: 'Note id from list_notes' };
 const versionProp = { type: 'string', description: 'The version returned by the latest read_note (or write) of this note' };
 
-export function buildTools(): ModelContextTool[] {
+export function buildTools(ctx: ToolContext = {}): ModelContextTool[] {
   // ref() over the current notes, fresh per call (see makeResolver).
   const ref = () => makeResolver(store.get(tabsAtom).tabs);
 
@@ -547,7 +708,8 @@ export function buildTools(): ModelContextTool[] {
       // No last-modified time: NoteCal only tracks it per device, and sync joins and backup
       // imports reset it, so agents would draw wrong conclusions from it.
       description:
-        `${NOTECAL_ABOUT}\n\nThis tool lists the user's notes in tab order: each note's id, title and line count. ` +
+        `${ctx.about === undefined ? NOTECAL_ABOUT : ctx.about}${ctx.about === '' ? '' : '\n\n'}` +
+        "This tool lists the user's notes in tab order: each note's id, title and line count. " +
         'The note open in the user\'s NoteCal window is marked `open: true`; use it for "this note" or "the note I have ' +
         'open". Use the id with the other tools.',
       inputSchema: { type: 'object', properties: {} },
@@ -731,17 +893,15 @@ export function buildTools(): ModelContextTool[] {
         const text = requireString(input, 'text');
         requireUniqueTitle(title);
         const tab = createTab(text, title);
-        const result = describeChange(tab.id, setTabs((s) => ({ ...s, tabs: [...s.tabs, tab] })));
-        showToast(`Agent created "${title}"`, {
-          label: 'Undo',
-          run: () => {
-            const { tabs } = store.get(tabsAtom);
-            const now = tabs.find((t) => t.id === tab.id);
-            if (!now) couldNotUndo(title, 'no longer exists');
-            else if (now.text !== tab.text) couldNotUndo(title);
-            else if (tabs.length <= 1) couldNotUndo(title, 'is the only note');
-            else removeNote(tab.id);
-          },
+        const snapshots = setTabs((s) => ({ ...s, tabs: [...s.tabs, tab] }));
+        const result = describeChange(tab.id, snapshots);
+        reportChange(ctx, { kind: 'create', note: tab, index: snapshots.after.length - 1 }, `Agent created "${title}"`, () => {
+          const { tabs } = store.get(tabsAtom);
+          const now = tabs.find((t) => t.id === tab.id);
+          if (!now) couldNotUndo(title, 'no longer exists');
+          else if (now.text !== tab.text) couldNotUndo(title);
+          else if (tabs.length <= 1) couldNotUndo(title, 'is the only note');
+          else removeNote(tab.id);
         });
         return result;
       },
@@ -762,7 +922,7 @@ export function buildTools(): ModelContextTool[] {
         const tab = findNote(input.id);
         const text = requireString(input, 'text', false);
         const next = tab.text === '' ? text : tab.text.endsWith('\n') ? tab.text + text : `${tab.text}\n${text}`;
-        return describeChange(tab.id, replaceNoteText(tab.id, next));
+        return describeChange(tab.id, replaceNoteText(ctx, tab.id, next));
       },
     },
     {
@@ -890,7 +1050,7 @@ export function buildTools(): ModelContextTool[] {
         const tab = findNote(input.id);
         requireVersion(tab, input, ref());
         const next = applyEdits(tab.text, parseEdits(input.edits));
-        return describeChange(tab.id, replaceNoteText(tab.id, next));
+        return describeChange(tab.id, replaceNoteText(ctx, tab.id, next));
       },
     },
     {
@@ -910,7 +1070,7 @@ export function buildTools(): ModelContextTool[] {
         requireVersion(tab, input, ref());
         const text = requireString(input, 'text');
         if (text === tab.text) throw toolError('The new text is identical to the current note; nothing to change.');
-        return describeChange(tab.id, replaceNoteText(tab.id, text));
+        return describeChange(tab.id, replaceNoteText(ctx, tab.id, text));
       },
     },
     {
@@ -938,16 +1098,18 @@ export function buildTools(): ModelContextTool[] {
         const from = tabs.findIndex((t) => t.id === tab.id);
         if (from === position - 1) throw toolError(`"${tab.title}" is already at position ${position}.`);
         const { after } = moveNote(tab.id, position - 1);
-        showToast(`Agent moved "${tab.title}"`, {
-          label: 'Undo',
-          run: () => {
+        reportChange(
+          ctx,
+          { kind: 'move', noteId: tab.id, title: tab.title, from, to: position - 1 },
+          `Agent moved "${tab.title}"`,
+          () => {
             // Only while it's still where the agent put it; otherwise a later reorder would be undone.
             const index = store.get(tabsAtom).tabs.findIndex((t) => t.id === tab.id);
             if (index === -1) couldNotUndo(tab.title, 'no longer exists');
             else if (index !== position - 1) couldNotUndo(tab.title, 'was moved since');
             else moveNote(tab.id, from);
           },
-        });
+        );
         return { moved: { id: tab.id, title: tab.title, position }, order: after.map((t, i) => ({ position: i + 1, title: t.title })) };
       },
     },
@@ -972,9 +1134,11 @@ export function buildTools(): ModelContextTool[] {
         const rename = (from: string, to: string) =>
           setTabs((s) => ({ ...s, tabs: s.tabs.map((t) => (t.id === tab.id && t.title === from ? { ...t, title: to, lastModified: Date.now() } : t)) }));
         const snapshots = rename(tab.title, title);
-        showToast(`Agent renamed "${tab.title}" to "${title}"`, {
-          label: 'Undo',
-          run: () => {
+        reportChange(
+          ctx,
+          { kind: 'rename', noteId: tab.id, from: tab.title, to: title },
+          `Agent renamed "${tab.title}" to "${title}"`,
+          () => {
             const { tabs } = store.get(tabsAtom);
             const now = tabs.find((t) => t.id === tab.id);
             if (!now) couldNotUndo(title, 'no longer exists');
@@ -983,7 +1147,7 @@ export function buildTools(): ModelContextTool[] {
               couldNotUndo(title, `can't be renamed back: another note is titled "${tab.title}"`);
             } else rename(title, tab.title);
           },
-        });
+        );
         return {
           id: tab.id,
           previous_title: tab.title,
@@ -1017,10 +1181,7 @@ export function buildTools(): ModelContextTool[] {
         const snapshots = removeNote(tab.id);
         // Puts the note back where it was, with this window's undo history for it (kept by
         // noteHistory). It doesn't switch the user's view, like the other tools.
-        showToast(`Agent deleted "${tab.title}"`, {
-          label: 'Undo',
-          run: () => restoreNote(tab, index),
-        });
+        reportChange(ctx, { kind: 'delete', note: tab, index }, `Agent deleted "${tab.title}"`, () => restoreNote(tab, index));
         return {
           deleted: { id: tab.id, title: tab.title },
           ...(brokenRefs.length

@@ -1,7 +1,8 @@
 import { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo, useSyncExternalStore, lazy, Suspense, type CSSProperties } from 'react';
 import { useAtom, getDefaultStore } from 'jotai';
 import { Tooltip } from 'react-tooltip';
-import { Calculator, Sun, Moon, Monitor, ZoomIn, ZoomOut, Plus, X, WrapText, MoreHorizontal, Download, Upload, Link, Cloud, CloudCheck, CloudOff, CloudAlert, Bot, Undo2, Redo2 } from 'lucide-react';
+import BetaSwitch from './components/BetaSwitch';
+import { Calculator, Sun, Moon, Monitor, ZoomIn, ZoomOut, Plus, X, WrapText, MoreHorizontal, Download, Upload, Link, Cloud, CloudCheck, CloudOff, CloudAlert, Bot, Undo2, Redo2, Sparkles, Loader2 } from 'lucide-react';
 import type { MathScope, NoteTab, Result, StoredTabsState } from './types';
 import CodeMirror from '@uiw/react-codemirror';
 import { EditorView, type ViewUpdate } from '@codemirror/view';
@@ -22,7 +23,7 @@ import {
   restoreScroll,
 } from './noteHistory';
 import { clearToast, showToast } from './toast';
-import { tabsAtom, windowActiveTabIdAtom, fontSizeAtom, wordWrapAtom, mathAtom, webMcpEnabledAtom } from './store';
+import { tabsAtom, windowActiveTabIdAtom, fontSizeAtom, wordWrapAtom, mathAtom, webMcpEnabledAtom, aiChatEnabledAtom, chatOpenAtom } from './store';
 import { processLines } from './evalUtils';
 import { initMath } from './constants';
 import { useMediaQuery } from './hooks/useMediaQuery';
@@ -47,6 +48,11 @@ import ShareModal from './components/ShareModal';
 import SortableTab from './components/SortableTab';
 import Toast from './components/Toast';
 const SyncModal = lazy(() => import('./components/SyncModal'));
+// The AI chat (AI SDK, providers, markdown) is only downloaded when the chat is opened.
+const ChatPanel = lazy(() => import('./chat/ChatPanel'));
+import type { ChatContext } from './chat/agent';
+import { aiSettingsAtom } from './chat/settings';
+import { exchangeOpenRouterCode, takeOpenRouterCallback, type OpenRouterAuthStatus } from './chat/openRouterAuth';
 import {
   DndContext,
   closestCenter,
@@ -56,6 +62,29 @@ import {
   SortableContext,
   horizontalListSortingStrategy,
 } from '@dnd-kit/sortable';
+
+/** Most of a selection the chat passes along as context; longer ones are cut. */
+const MAX_SELECTION_CHARS = 4000;
+
+type EditorSelectionLines = NonNullable<ChatContext['selection']>;
+
+/** The whole lines a non-empty editor selection touches, or null. */
+function selectedLines(state: EditorView['state']): EditorSelectionLines | null {
+  const { from, to } = state.selection.main;
+  if (from === to) return null;
+  const first = state.doc.lineAt(from);
+  // A selection ending at the very start of a line doesn't include that line.
+  let last = state.doc.lineAt(to);
+  if (to === last.from && last.number > first.number) last = state.doc.line(last.number - 1);
+  const text = state.doc.sliceString(first.from, last.to).slice(0, MAX_SELECTION_CHARS);
+  return { fromLine: first.number, toLine: last.number, text };
+}
+
+/** Keeps the previous object when the selected lines didn't change, so App doesn't re-render. */
+const keepSameSelection = (next: EditorSelectionLines | null) => (prev: EditorSelectionLines | null) =>
+  prev === next || (prev && next && prev.fromLine === next.fromLine && prev.toLine === next.toLine && prev.text === next.text)
+    ? prev
+    : next;
 
 export default function App() {
   const [savedTabsState, savedSetTabsState] = useAtom(tabsAtom);
@@ -173,6 +202,36 @@ export default function App() {
     return () => window.removeEventListener('hashchange', openFromLink);
   }, []);
 
+  // AI chat: a docked column from lg up, a full-screen sheet below (the editor would be ~180px at md).
+  const [isChatOpen, setIsChatOpen] = useAtom(chatOpenAtom);
+  const isChatDocked = useMediaQuery('(min-width: 1024px)');
+  const [chatAuth, setChatAuth] = useState<OpenRouterAuthStatus | null>(null);
+  // Opened with the header button (not restored on load): the chat may take focus.
+  const [chatOpenedByUser, setChatOpenedByUser] = useState(false);
+  // Lines selected in the editor, for the chat's context chip.
+  const [editorSelection, setEditorSelection] = useState<EditorSelectionLines | null>(null);
+  // The cursor's line, for the chat's context; only a move to another line re-renders.
+  const [cursorLine, setCursorLine] = useState(1);
+
+  // Back from OpenRouter's sign-in (chat setup): trade the code for a key and reopen the chat.
+  // The parameters are stripped as they're read, so StrictMode's second run finds nothing.
+  useEffect(() => {
+    const code = takeOpenRouterCallback();
+    if (code === null || isViewingSharedRef.current) return;
+    // The sign-in was started from the chat, so it's opted in (e.g. even if switched off meanwhile).
+    getDefaultStore().set(aiChatEnabledAtom, true);
+    setIsChatOpen(true);
+    // The exchange takes a moment: setup shows OpenRouter selected with a spinner meanwhile.
+    getDefaultStore().set(aiSettingsAtom, (s) => ({ ...s, provider: 'openrouter' }));
+    setChatAuth({ state: 'connecting' });
+    exchangeOpenRouterCode(code)
+      .then((key) => {
+        getDefaultStore().set(aiSettingsAtom, (s) => ({ ...s, provider: 'openrouter', keys: { ...s.keys, openrouter: key } }));
+        setChatAuth({ state: 'connected' });
+      })
+      .catch((e: unknown) => setChatAuth({ state: 'failed', message: e instanceof Error ? e.message : String(e) }));
+  }, [setIsChatOpen]);
+
   useClickOutside(overflowRef, () => setIsOverflowOpen(false), isOverflowOpen);
 
   const currencyLoaded = useCurrencyRates();
@@ -212,6 +271,10 @@ export default function App() {
   // onChange's or onUpdate's identity changes.
   const handleEditorUpdate = useCallback((update: ViewUpdate) => {
     if (update.transactions.length) readHistoryDepth(update.state);
+    if (update.selectionSet || update.docChanged) {
+      setEditorSelection(keepSameSelection(selectedLines(update.state)));
+      setCursorLine(update.state.doc.lineAt(update.state.selection.main.head).number);
+    }
   }, [readHistoryDepth]);
 
   const undoInEditor = useCallback(() => { if (editorView) undo(editorView); }, [editorView]);
@@ -222,6 +285,8 @@ export default function App() {
   const handleCreateEditor = (view: EditorView) => {
     setEditorView(view);
     readHistoryDepth(view.state);
+    setEditorSelection(keepSameSelection(selectedLines(view.state)));
+    setCursorLine(view.state.doc.lineAt(view.state.selection.main.head).number);
     restoreScroll(editorHistoryKey, view);
   };
 
@@ -247,6 +312,9 @@ export default function App() {
   // Not offered in ?v= shared view: those notes aren't the user's to expose.
   const showWebMcpToggle = webMcpSupport === 'native' && !isViewingShared;
   useWebMcp(showWebMcpToggle && webMcpEnabled);
+  const [aiChatEnabled, setAiChatEnabled] = useAtom(aiChatEnabledAtom);
+  // Works in every browser, so it's offered everywhere except the ?v= shared view.
+  const showAiChatToggle = !isViewingShared;
   const currencyLoadedRef = useRef(false);
 
   // Built when the dialog opens, so the link is a snapshot of that moment.
@@ -512,6 +580,49 @@ export default function App() {
     </div>
   );
 
+  const showChat = isChatOpen && !isViewingShared && aiChatEnabled;
+  const chatContext: ChatContext | null = isViewingShared
+    ? null
+    : {
+        noteId: activeTabId,
+        title: activeTab.title,
+        ...(editorSelection ? { selection: editorSelection } : { cursorLine }),
+      };
+
+  const renderChat = (layout: 'docked' | 'sheet') => (
+    <Suspense
+      fallback={
+        <div
+          className={`${layout === 'docked' ? 'w-[360px] shrink-0 border-l' : 'fixed inset-0 z-40'} flex items-center justify-center text-sm ${
+            isDarkMode ? 'bg-slate-950 border-slate-800 text-slate-400' : 'bg-white border-slate-200 text-slate-500'
+          } gap-2`}
+        >
+          <Loader2 size={16} className="animate-spin" aria-hidden />
+          Loading…
+        </div>
+      }
+    >
+      <ChatPanel
+        focusComposer={chatOpenedByUser && layout === 'docked'}
+        isDarkMode={isDarkMode}
+        layout={layout}
+        context={chatContext}
+        auth={chatAuth}
+        onOpenNote={(id) => {
+          if (!tabs.some((t) => t.id === id)) return;
+          selectTab(id);
+          // The sheet covers the editor; close it so the note is visible.
+          if (layout === 'sheet') setIsChatOpen(false);
+        }}
+        onClose={() => {
+          setIsChatOpen(false);
+          setChatAuth(null);
+          editorView?.focus();
+        }}
+      />
+    </Suspense>
+  );
+
   return (
     <div className={`flex flex-col h-screen font-sans transition-colors duration-200 ${isDarkMode ? 'bg-slate-900 text-slate-100' : 'bg-slate-50 text-slate-900'}`}>
       <style>{`
@@ -537,6 +648,32 @@ export default function App() {
         </div>
         
         <div className="flex items-center gap-x-2.5">
+          {/* AI chat (first in the header on all screens, once opted in under ⋯; not in the shared view,
+              whose notes aren't the user's) */}
+          {!isViewingShared && aiChatEnabled && (
+            <button type="button"
+              onClick={() => {
+                setChatOpenedByUser(!isChatOpen);
+                setIsChatOpen(!isChatOpen);
+              }}
+              aria-label={isChatOpen ? 'Close AI assistant' : 'Open AI assistant'}
+              aria-pressed={isChatOpen}
+              className={`p-2.5 rounded-lg border transition-colors ${
+                isChatOpen
+                  ? isDarkMode
+                    ? 'border-emerald-700 bg-emerald-900/30 text-emerald-400'
+                    : 'border-emerald-300 bg-emerald-50 text-emerald-600'
+                  : isDarkMode
+                    ? 'border-slate-800 bg-slate-900 text-slate-400 hover:text-emerald-400 hover:border-slate-700'
+                    : 'border-slate-200 bg-slate-100 text-slate-500 hover:text-emerald-600 hover:border-slate-300'
+              }`}
+              data-tooltip-id="header-tooltip"
+              data-tooltip-content="AI assistant"
+            >
+              <Sparkles size={17} />
+            </button>
+          )}
+
           {/* Desktop inline controls */}
           <div className="hidden md:flex items-center gap-x-2.5">
             <div className={`flex items-center rounded-lg border transition-colors ${isDarkMode ? 'border-slate-800 bg-slate-900 text-slate-400 hover:border-slate-700' : 'border-slate-200 bg-slate-100 text-slate-500 hover:border-slate-300'}`}>
@@ -705,31 +842,30 @@ export default function App() {
                 >
                   <Link size={16} /> Create share link
                 </button>
-                {/* Experimental: only offered when the browser supports WebMCP */}
+                {/* Experimental, opt-in features (the WebMCP one only where the browser supports it) */}
+                {(showAiChatToggle || showWebMcpToggle) && (
+                  <div className={`mx-3.5 my-1.5 border-t ${isDarkMode ? 'border-slate-700' : 'border-slate-200'}`} />
+                )}
+                {showAiChatToggle && (
+                  <BetaSwitch
+                    icon={<Sparkles size={16} />}
+                    label="AI assistant"
+                    checked={aiChatEnabled}
+                    onChange={(on) => {
+                      setAiChatEnabled(on);
+                      if (!on) setIsChatOpen(false);
+                    }}
+                    isDarkMode={isDarkMode}
+                  />
+                )}
                 {showWebMcpToggle && (
-                  <>
-                    <div className={`mx-3.5 my-1.5 border-t ${isDarkMode ? 'border-slate-700' : 'border-slate-200'}`} />
-                    <button type="button"
-                      role="switch"
-                      aria-checked={webMcpEnabled}
-                      onClick={() => setWebMcpEnabled(!webMcpEnabled)}
-                      className={`flex items-center gap-3 px-3.5 py-2 text-sm transition-colors ${isDarkMode ? 'text-slate-300 hover:bg-slate-800 active:bg-slate-700' : 'text-slate-600 hover:bg-slate-100 active:bg-slate-200'}`}
-                    >
-                      <Bot size={16} />
-                      <span>WebMCP</span>
-                      <span className={`px-1.5 rounded border text-xs leading-4 ${isDarkMode ? 'border-slate-700 text-slate-400' : 'border-slate-300 text-slate-500'}`}>
-                        Beta
-                      </span>
-                      <span
-                        aria-hidden="true"
-                        className={`ml-auto relative inline-flex h-4 w-7 shrink-0 rounded-full transition-colors ${
-                          webMcpEnabled ? 'bg-emerald-500' : isDarkMode ? 'bg-slate-600' : 'bg-slate-300'
-                        }`}
-                      >
-                        <span className={`absolute top-0.5 left-0.5 h-3 w-3 rounded-full bg-white shadow transition-transform ${webMcpEnabled ? 'translate-x-3' : ''}`} />
-                      </span>
-                    </button>
-                  </>
+                  <BetaSwitch
+                    icon={<Bot size={16} />}
+                    label="WebMCP"
+                    checked={webMcpEnabled}
+                    onChange={setWebMcpEnabled}
+                    isDarkMode={isDarkMode}
+                  />
                 )}
               </div>
             )}
@@ -738,6 +874,9 @@ export default function App() {
         </div>
       </header>
 
+      {/* Notes (tabs + editor + results), with the docked chat beside them on wide screens */}
+      <div className="flex flex-1 min-h-0">
+      <div className="flex flex-1 min-w-0 flex-col">
       {/* Tabs */}
       <DndContext
         sensors={sensors}
@@ -912,6 +1051,10 @@ export default function App() {
           </div>
         </div>
       </main>
+      </div>
+      {showChat && isChatDocked && renderChat('docked')}
+      </div>
+      {showChat && !isChatDocked && renderChat('sheet')}
 
       {/* Instant Result Popup */}
       {popup.visible && (
